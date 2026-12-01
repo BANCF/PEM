@@ -20,8 +20,14 @@ export async function GET(request: Request) {
     const forceSync = searchParams.get('forceSync') === 'true';
     const catchUpDaysParam = searchParams.get('catchUpDays');
     const catchUpDays = catchUpDaysParam ? parseInt(catchUpDaysParam, 10) : undefined;
+    const triggerSourceParam = searchParams.get('triggerSource');
+    const allowedTriggerSources = ['cron', 'daily_1615', 'in_class', 'manual'] as const;
+    type TriggerSource = (typeof allowedTriggerSources)[number];
+    const triggerSource: TriggerSource = allowedTriggerSources.includes(triggerSourceParam as TriggerSource)
+      ? (triggerSourceParam as TriggerSource)
+      : 'manual';
 
-    const result = await ClassHubService.fetchClasses(uid, forceSync, catchUpDays);
+    const result = await ClassHubService.fetchClasses(uid, forceSync, catchUpDays, { triggerSource });
 
     return NextResponse.json(result);
   } catch (error: any) {
