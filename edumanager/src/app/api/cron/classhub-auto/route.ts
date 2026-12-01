@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { adminDb } from "@/lib/firebase/admin";
 import { ClassHubService } from "@/lib/services/classhub.service";
+import { selectNonConflictingCronBatch, type CronTaskDueItem } from "@/lib/services/classhub/multiTeacher";
 import { pruneState, runPool } from "@/lib/services/classhub/state";
 
 export const maxDuration = 60;
@@ -14,14 +15,15 @@ function getVietnamNow() {
     day: "2-digit",
     hour: "2-digit",
     minute: "2-digit",
-    hour12: false,
+    hourCycle: "h23",
   }).formatToParts(now);
   const map: Record<string, string> = {};
   for (const p of vnParts) {
     if (p.type !== "literal") map[p.type] = p.value;
   }
   const ymd = `${map.year}-${map.month}-${map.day}`;
-  const hour = Number(map.hour || 0);
+  const rawHour = Number(map.hour || 0);
+  const hour = rawHour === 24 ? 0 : rawHour;
   const minute = Number(map.minute || 0);
   return { ymd, hour, minute, ts: now.getTime() };
 }
@@ -71,6 +73,7 @@ export async function GET(request: Request) {
       priority: number;
       action: "attend_1615" | "attend_in_class" | "scout_only";
       dueCount: number;
+      dueItems: CronTaskDueItem[];
     }
 
     const tasks: TeacherTask[] = [];
@@ -131,6 +134,11 @@ export async function GET(request: Request) {
           priority: 1,
           action: isPast1615 ? "attend_1615" : "attend_in_class",
           dueCount: dueItems.length,
+          dueItems: dueItems.map((it: any) => ({
+            key: String(it.key),
+            role: it.role,
+            isMultiTeacher: Boolean(it.isMultiTeacher),
+          })),
         });
       } else if (shouldRunDaily1615) {
         tasks.push({
@@ -139,6 +147,11 @@ export async function GET(request: Request) {
           priority: 2,
           action: "attend_1615",
           dueCount: 0,
+          dueItems: uncompletedItems.map((it: any) => ({
+            key: String(it.key),
+            role: it.role,
+            isMultiTeacher: Boolean(it.isMultiTeacher),
+          })),
         });
       } else if (needsDailyScout) {
         tasks.push({
@@ -147,6 +160,11 @@ export async function GET(request: Request) {
           priority: 3,
           action: "scout_only",
           dueCount: 0,
+          dueItems: uncompletedItems.map((it: any) => ({
+            key: String(it.key),
+            role: it.role,
+            isMultiTeacher: Boolean(it.isMultiTeacher),
+          })),
         });
       } else {
         upToDateTeachers++;
@@ -181,9 +199,9 @@ export async function GET(request: Request) {
       });
     }
 
-    // 3. Giới hạn tối đa 4 giáo viên mỗi request (concurrency = 2, ngân sách 34s) để tuyệt đối không bao giờ chạm timeout 60s của Vercel
+    // 3. Loại bỏ xung đột cùng 1 mã tiết giữa GV chính & Trợ giảng trong cùng lô, giới hạn 4 GV/nhịp
     const TIME_BUDGET_MS = 34 * 1000;
-    const batchTasks = tasks.slice(0, 4);
+    const { selected: batchTasks, deferredConflicts } = selectNonConflictingCronBatch(tasks, 4);
     const summaryDetails: any[] = [];
 
     await runPool(
@@ -201,7 +219,9 @@ export async function GET(request: Request) {
 
         try {
           if (task.action === "scout_only") {
-            const scoutRes = await ClassHubService.fetchClasses(task.uid, false);
+            const scoutRes = await ClassHubService.fetchClasses(task.uid, false, undefined, {
+              triggerSource: "cron",
+            });
             const readyList = Array.isArray(scoutRes.data) ? scoutRes.data : [];
             // Nếu quét lịch đầu ngày phát hiện có tiết cần điểm danh ngay -> truyền thẳng targetClasses (không quét lại lần 2!)
             if (readyList.length > 0 && Date.now() - startTs < TIME_BUDGET_MS) {
@@ -266,6 +286,8 @@ export async function GET(request: Request) {
       pendingTasksFound: tasks.length,
       processedCount: summaryDetails.length,
       remainingTasks,
+      deferredConflictsCount: deferredConflicts.length,
+      deferredConflicts,
       details: summaryDetails,
     });
   } catch (error: any) {

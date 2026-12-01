@@ -320,7 +320,7 @@ export default function ClasshubAttendancePage() {
         return;
       }
 
-      const candidates = previewData.candidates || [];
+      const candidates = previewData.candidates || previewData.items || [];
       if (candidates.length === 0) {
         toast.success("Không có tiết nào của bạn nằm trong khoảng thời gian đã chọn.", {
           id: toastId,
@@ -333,7 +333,7 @@ export default function ClasshubAttendancePage() {
         .slice(0, 12)
         .map(
           (item: any, idx: number) =>
-            `${idx + 1}. [${item.dateYmd}] ${item.label} (${
+            `${idx + 1}. [${item.dateYmd || item.date}] ${item.label} (${
               item.role === "assistant" ? "GV phụ" : "GV chính"
             })`
         )
@@ -800,7 +800,7 @@ export default function ClasshubAttendancePage() {
                               </span>
                               {item.role === "assistant" && (
                                 <span className="text-[11px] font-semibold text-indigo-600 bg-indigo-50 px-2 py-0.5 rounded border border-indigo-100 shrink-0">
-                                  GV phụ
+                                  {item.isMultiTeacher ? "Nhiều GV (+9p)" : "GV phụ"}
                                 </span>
                               )}
                             </div>
@@ -991,7 +991,16 @@ export default function ClasshubAttendancePage() {
                           </span>
                         )}
                       </td>
-                      <td className="py-4 px-6">{renderRoleBadge(cls.role)}</td>
+                      <td className="py-4 px-6">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {renderRoleBadge(cls.role)}
+                          {cls.isMultiTeacher && (
+                            <span className="px-2 py-0.5 bg-purple-50 text-purple-700 rounded text-[11px] font-bold border border-purple-200">
+                              {cls.role === "assistant" ? `Nhiều GV (+9p)` : `${cls.instructorCount || 2} GV`}
+                            </span>
+                          )}
+                        </div>
+                      </td>
                       <td className="py-4 px-6">
                         <div className="text-sm font-medium text-slate-700">
                           {cls.dateYmd || cls.raw_data?.class_schedule_date || cls.raw_data?.date}
@@ -1015,9 +1024,25 @@ export default function ClasshubAttendancePage() {
                                 <FlaskConical size={13} /> {detail.reason}
                               </div>
                               {detail.plan && (
-                                <div className="font-mono text-[11px] text-indigo-700">
-                                  Bản ghi GV: [{detail.plan.teacherRecordIds?.join(", ") || "không"}] | Cần tick: [
-                                  {detail.plan.pendingTickIds?.join(", ") || "0"}]
+                                <div className="font-mono text-[11px] text-indigo-700 space-y-0.5">
+                                  <div>
+                                    Bản ghi GV: [{detail.plan.teacherRecordIds?.join(", ") || "không"}] | Cần tick: [
+                                    {detail.plan.pendingTickIds?.join(", ") || "0"}]
+                                  </div>
+                                  {(detail.plan.willUnlockTeacherSheet || detail.plan.willDeferTeacherLock) && (
+                                    <div className="flex flex-wrap gap-1.5 pt-0.5">
+                                      {detail.plan.willUnlockTeacherSheet && (
+                                        <span className="px-1.5 py-0.5 bg-amber-100 text-amber-900 rounded font-sans font-semibold">
+                                          🔓 Mở khoá sổ GV → Tick → Khoá lại
+                                        </span>
+                                      )}
+                                      {detail.plan.willDeferTeacherLock && (
+                                        <span className="px-1.5 py-0.5 bg-blue-100 text-blue-900 rounded font-sans font-semibold">
+                                          ⏳ Nhường GV chính chốt Sổ GV
+                                        </span>
+                                      )}
+                                    </div>
+                                  )}
                                 </div>
                               )}
                             </div>

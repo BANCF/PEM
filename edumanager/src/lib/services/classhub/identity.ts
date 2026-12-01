@@ -137,7 +137,7 @@ export const isExcludedByTeacherName = (entity: any, identity: TeacherIdentity):
     return !teacherNameMatches(rawTeacherFields, identity.name);
 };
 
-const OWN_ID_KEY_RE = /(^|_)(instructor|teacher|worker|person|staff|employee)(_site)?_id$|^site_id$/;
+const OWN_ID_KEY_RE = /(^|_)(instructor|teacher|worker|person|staff|employee|workspace)(_site)?_id$|^site_id$/;
 const NOT_OWNER_KEY_RE = /^_*(create|update|working|member_of|owner|approve|approved)_/;
 
 /**
@@ -199,11 +199,59 @@ export const findMeInCoTeachers = (coTeachers: any, identity: TeacherIdentity): 
 };
 
 /**
+ * Gom danh sách ID giáo viên duy nhất của 1 tiết từ các trường vai trò
+ * (tránh bẫy ClassHub ghi trùng 1 ID vào cả main_instructor và assistant_instructors).
+ */
+export const getUniqueInstructorIds = (entity: any): string[] => {
+    if (!entity) return [];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const id of [
+        ...parseIdList(entity.instructor_site_ids),
+        ...parseIdList(entity.main_instructor),
+        ...parseIdList(entity.assistant_instructors)
+    ]) {
+        if (!seen.has(id)) {
+            seen.add(id);
+            out.push(id);
+        }
+    }
+    return out;
+};
+
+/**
+ * Tiết học có nhiều hơn 1 giáo viên tham gia giảng dạy / trợ giảng.
+ */
+export const isMultiTeacherClass = (entity: any): boolean => getUniqueInstructorIds(entity).length > 1;
+
+/**
+ * Trạng thái điểm danh cá nhân của tài khoản đang đăng nhập do API danh sách ClassHub trả sẵn.
+ */
+export const getPersonalRecordedStatus = (entity: any): string =>
+    String(entity?.your_attendance_recorded || '').trim();
+
+/**
+ * Chỉ coi là chưa điểm danh cá nhân khi có giá trị trạng thái rõ ràng thuộc nhóm chưa tick.
+ * (Không đánh nhầm các trạng thái đã ghi nhận như LATE_ARRIVAL / ABSENT thành chưa điểm danh.)
+ */
+export const isPersonalRecordPending = (status: unknown): boolean => {
+    const s = String(status || '').trim().toUpperCase();
+    if (!s) return false;
+    return s.includes('NO_ATTENDANCE') || s.includes('PENDING') || s === '0';
+};
+
+/**
  * Trạng thái điểm danh coi là "đã xong" (3.8.11)
  */
 export const isDoneStatus = (status: unknown): boolean => {
     const s = String(status || '').toUpperCase();
-    return s.includes('ACCEPTED') || s.includes('PRESENT') || s.includes('FULL_ATTENDANCE');
+    return (
+        s.includes('ACCEPTED') ||
+        s.includes('PRESENT') ||
+        s.includes('FULL_ATTENDANCE') ||
+        s.includes('LATE_ARRIVAL') ||
+        s.includes('REMOTE')
+    );
 };
 
 /**

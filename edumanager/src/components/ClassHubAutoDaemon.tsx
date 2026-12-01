@@ -13,14 +13,15 @@ function getVietnamNow() {
     day: "2-digit",
     hour: "2-digit",
     minute: "2-digit",
-    hour12: false,
+    hourCycle: "h23",
   }).formatToParts(now);
   const map: Record<string, string> = {};
   for (const p of vnParts) {
     if (p.type !== "literal") map[p.type] = p.value;
   }
   const ymd = `${map.year}-${map.month}-${map.day}`;
-  const hour = Number(map.hour || 0);
+  const rawHour = Number(map.hour || 0);
+  const hour = rawHour === 24 ? 0 : rawHour;
   const minute = Number(map.minute || 0);
   return { ymd, hour, minute, ts: now.getTime() };
 }

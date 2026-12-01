@@ -11,6 +11,13 @@ import {
     runPool
 } from './classhub/state';
 import { getClassKey, getClassLabel, getMyRole, isExcludedByTeacherName } from './classhub/identity';
+import {
+    AUTO_CRON_LOOKBACK_DAYS,
+    acquireClassLock,
+    getUnlockBufferMinutesForClass,
+    isPastDailySweepVN,
+    releaseClassLock
+} from './classhub/multiTeacher';
 import { decodeOhkeText } from './classhub/text';
 import { extractClassDateYmd, getClassUnlockInfo, ymdVN } from './classhub/time';
 
@@ -116,14 +123,28 @@ export class ClassHubService {
         }
     }
 
-    static async fetchClasses(uid: string, forceSync = false, catchUpDaysOverride?: number) {
+    static async fetchClasses(
+        uid: string,
+        forceSync = false,
+        catchUpDaysOverride?: number,
+        options?: { triggerSource?: 'manual' | 'in_class' | 'daily_1615' | 'cron' }
+    ) {
         const { cookie, state } = await this.getValidSession(uid);
         if (catchUpDaysOverride && Number.isFinite(catchUpDaysOverride) && catchUpDaysOverride >= 1 && catchUpDaysOverride <= 365) {
             state.catchUpDays = catchUpDaysOverride;
         }
-        const daysBack = forceSync ? Math.max(30, state.catchUpDays || DEFAULT_CATCH_UP_DAYS) : (state.catchUpDays || DEFAULT_CATCH_UP_DAYS);
+        const triggerSource = options?.triggerSource || 'manual';
+        const mode = triggerSource === 'manual' ? 'manual' : 'auto';
+        const isDailySweep = triggerSource === 'daily_1615' || isPastDailySweepVN();
+        const configuredDays = state.catchUpDays || DEFAULT_CATCH_UP_DAYS;
+        const daysBack =
+            mode === 'auto'
+                ? Math.min(configuredDays, AUTO_CRON_LOOKBACK_DAYS)
+                : forceSync
+                    ? Math.max(30, configuredDays)
+                    : configuredDays;
 
-        console.log('[ClassHub 3.8.11] Fetching classes. ForceSync:', forceSync, 'daysBack:', daysBack);
+        console.log(`[ClassHub 3.8.11] Fetching classes. Mode=${mode}, ForceSync=${forceSync}, daysBack=${daysBack}`);
         const api = new ClasshubAPI('61892', '', cookie, (msg: string) => console.log(msg), state);
 
         // 1. Xác định danh tính Giáo viên (ID + Họ tên từ Ohke.worker)
@@ -136,18 +157,22 @@ export class ClassHubService {
             maxPages: Math.max(30, Math.ceil(daysBack / 2))
         });
 
-        // 3. Phân loại tiết học theo vai trò ID, trạng thái sổ GV/HS và giờ mở khoá
+        // 3. Phân loại tiết học theo vai trò ID, trạng thái cá nhân `your_attendance_recorded` và giờ mở khoá
         const classified = api.classifyAllClasses(allClasses, 5, {
             minDateYmd: catchUpMinYmd(daysBack),
             ignoreBlock: forceSync,
-            ignoreCompletedCache: forceSync
+            ignoreCompletedCache: forceSync,
+            mode,
+            isDailySweep,
+            daysBack
         });
 
-        // 4. Lưu lịch điểm danh sắp tới (syncScheduleToBackground chuẩn 3.8.11)
+        // 4. Lưu lịch điểm danh sắp tới (dùng autoUnlockInfo: GV phụ lớp nhiều GV trễ +9p)
         const now = Date.now();
         const upcomingItems: UpcomingClassItem[] = [];
         for (const item of [...classified.ready, ...classified.locked]) {
-            const unlockTs = item.unlockInfo.unlockTimestamp;
+            const autoUnlock = item.autoUnlockInfo || item.unlockInfo;
+            const unlockTs = autoUnlock.unlockTimestamp;
             if (!Number.isFinite(unlockTs)) continue;
             const triggerTimeMs = Math.ceil(Math.max(unlockTs, now) / 60000) * 60000;
             const entity = item.entity || {};
@@ -155,11 +180,14 @@ export class ClassHubService {
                 key: item.id,
                 label: item.label || getClassLabel(entity),
                 className: decodeOhkeText(entity.student_class_name || entity.class_name || 'Lớp học'),
-                date: item.unlockInfo?.dateYmd || String(entity.class_schedule_date || '').slice(0, 10),
+                date: autoUnlock?.dateYmd || String(entity.class_schedule_date || '').slice(0, 10),
                 triggerTs: triggerTimeMs,
-                unlockTime: item.unlockInfo?.timeString || '',
+                unlockTime: autoUnlock?.timeString || '',
                 role: item.role,
-                isCatchUp: Boolean(item.isCatchUp)
+                isCatchUp: Boolean(item.isCatchUp),
+                isMultiTeacher: item.isMultiTeacher,
+                instructorCount: item.instructorIds.length,
+                autoUnlockTime: autoUnlock?.timeString || ''
             });
         }
 
@@ -183,9 +211,14 @@ export class ClassHubService {
                 studyClassStatus: entity.attendance_sheet_status || entity.status,
                 teacherSheetStatus: entity.instructor_attendance_status || entity.instructor_attendance_sheet_status || '',
                 role: c.role,
+                isMultiTeacher: Boolean(c.isMultiTeacher),
+                instructorCount: Array.isArray(c.instructorIds) ? c.instructorIds.length : 1,
+                needsUnlockToTick: Boolean(c.needsUnlockToTick),
+                personalRecordedStatus: c.personalRecordedStatus || '',
                 isCatchUp: Boolean(c.isCatchUp),
                 isLocked,
                 unlockTime: c.unlockInfo?.timeString || '',
+                autoUnlockTime: c.autoUnlockInfo?.timeString || c.unlockInfo?.timeString || '',
                 unlockTimestamp: c.unlockInfo?.unlockTimestamp,
                 dateYmd: c.unlockInfo?.dateYmd || String(entity.class_schedule_date || '').slice(0, 10),
                 label: c.label || getClassLabel(entity),
@@ -239,6 +272,9 @@ export class ClassHubService {
 
         const forceSync = Boolean(params.forceSync);
         const dryRun = Boolean(params.dryRun);
+        const triggerSource = params.triggerSource || 'manual';
+        const mode = triggerSource === 'manual' ? 'manual' : 'auto';
+        const isDailySweep = triggerSource === 'daily_1615' || isPastDailySweepVN();
 
         let api: ClasshubAPI | null = null;
         try {
@@ -281,6 +317,7 @@ export class ClassHubService {
             );
 
             if (params.targetClasses && Array.isArray(params.targetClasses) && params.targetClasses.length > 0 && requestedKeys.size === 0) {
+                const todayYmd = ymdVN();
                 for (const rawItem of params.targetClasses) {
                     const entity = rawItem?.entity || rawItem;
                     if (!entity) continue;
@@ -291,21 +328,31 @@ export class ClassHubService {
                         api.log(`⚠️ Bỏ qua tiết [${masterKey}] do không thuộc danh sách giảng dạy của [${identity.id}] ${identity.name}.`);
                         continue;
                     }
-                    const unlockInfo = getClassUnlockInfo(entity, 5);
+                    const effectiveBuffer = getUnlockBufferMinutesForClass(entity, role, mode);
+                    const unlockInfo = getClassUnlockInfo(entity, effectiveBuffer);
                     if (!unlockInfo.isSafe) {
                         api.log(`⏳ Bỏ qua tiết [${masterKey}] do chưa đến giờ mở khoá (${unlockInfo.timeString}).`);
                         continue;
                     }
+                    const classDate = extractClassDateYmd(entity) || String(entity.class_schedule_date || '').slice(0, 10);
                     myClasses.push({
                         id: masterKey,
                         sourceApi: rawItem.sourceApi || entity.sourceApi || '',
+                        unlockInfo,
+                        isCatchUp: Boolean(classDate && classDate < todayYmd),
                         entity
                     });
                 }
             } else {
-                const daysBack = forceSync
-                    ? Math.max(30, api.state.catchUpDays || DEFAULT_CATCH_UP_DAYS)
+                const configuredDays = Number.isFinite(params.catchUpDays)
+                    ? Number(params.catchUpDays)
                     : (api.state.catchUpDays || DEFAULT_CATCH_UP_DAYS);
+                const daysBack =
+                    mode === 'auto' && !Number.isFinite(params.catchUpDays)
+                        ? Math.min(configuredDays, AUTO_CRON_LOOKBACK_DAYS)
+                        : forceSync
+                            ? Math.max(30, configuredDays)
+                            : configuredDays;
 
                 const allClasses = await api.scanAllClasses({
                     daysBack,
@@ -315,25 +362,34 @@ export class ClassHubService {
                 const classified = api.classifyAllClasses(allClasses, 5, {
                     minDateYmd: catchUpMinYmd(daysBack),
                     ignoreBlock: forceSync || requestedKeys.size > 0,
-                    ignoreCompletedCache: forceSync || requestedKeys.size > 0
+                    ignoreCompletedCache: forceSync || requestedKeys.size > 0,
+                    mode,
+                    isDailySweep,
+                    daysBack
                 });
 
-                // Cập nhật luôn upcomingClasses khi chạy ngầm
+                // Cập nhật luôn upcomingClasses khi chạy ngầm (dùng autoUnlockInfo)
                 const now = Date.now();
                 api.state.upcomingClasses = {
                     scannedAt: now,
                     items: [...classified.ready, ...classified.locked]
-                        .filter(item => Number.isFinite(item.unlockInfo.unlockTimestamp))
-                        .map(item => ({
-                            key: item.id,
-                            label: item.label || getClassLabel(item.entity || {}),
-                            className: decodeOhkeText(item.entity?.student_class_name || item.entity?.class_name || 'Lớp học'),
-                            date: item.unlockInfo?.dateYmd || String(item.entity?.class_schedule_date || '').slice(0, 10),
-                            triggerTs: Math.ceil(Math.max(item.unlockInfo.unlockTimestamp, now) / 60000) * 60000,
-                            unlockTime: item.unlockInfo?.timeString || '',
-                            role: item.role,
-                            isCatchUp: Boolean(item.isCatchUp)
-                        }))
+                        .filter(item => Number.isFinite((item.autoUnlockInfo || item.unlockInfo).unlockTimestamp))
+                        .map(item => {
+                            const autoUnlock = item.autoUnlockInfo || item.unlockInfo;
+                            return {
+                                key: item.id,
+                                label: item.label || getClassLabel(item.entity || {}),
+                                className: decodeOhkeText(item.entity?.student_class_name || item.entity?.class_name || 'Lớp học'),
+                                date: autoUnlock?.dateYmd || String(item.entity?.class_schedule_date || '').slice(0, 10),
+                                triggerTs: Math.ceil(Math.max(autoUnlock.unlockTimestamp, now) / 60000) * 60000,
+                                unlockTime: autoUnlock?.timeString || '',
+                                role: item.role,
+                                isCatchUp: Boolean(item.isCatchUp),
+                                isMultiTeacher: item.isMultiTeacher,
+                                instructorCount: item.instructorIds.length,
+                                autoUnlockTime: autoUnlock?.timeString || ''
+                            };
+                        })
                 };
                 api.state.lastScoutDate = ymdVN();
 
@@ -358,25 +414,30 @@ export class ClassHubService {
                         timeZone: 'Asia/Ho_Chi_Minh',
                         hour: '2-digit',
                         minute: '2-digit',
-                        hour12: false
-                    }).format(new Date()).split(':');
-                    const h = parseInt(vnParts[0], 10) || 0;
-                    const m = parseInt(vnParts[1], 10) || 0;
+                        hourCycle: 'h23'
+                    }).formatToParts(new Date());
+                    const rawH = parseInt(vnParts.find(p => p.type === 'hour')?.value || '0', 10) || 0;
+                    const h = rawH === 24 ? 0 : rawH;
+                    const m = parseInt(vnParts.find(p => p.type === 'minute')?.value || '0', 10) || 0;
                     if (h > 16 || (h === 16 && m >= 15)) {
                         api.state.lastRunDate = ymdVN();
                         api.log(`📅 Đã đóng dấu hoàn thành điểm danh cho ngày hôm nay (${api.state.lastRunDate}).`);
                     }
+                    api.state.runLockUntil = 0;
+                    api.state.lastBatchRun = {
+                        at: Date.now(),
+                        result: 'opened',
+                        message: 'Không có tiết nào cần điểm danh ngay',
+                        done: 0,
+                        locked: 0,
+                        errors: 0
+                    };
+                    api.state.recentLogs = [...(api.state.recentLogs || []), ...(api.logBuffer || [])].slice(-30);
+                    await this.saveUserState(uid, api.state);
                 }
-                api.state.runLockUntil = 0;
-                api.state.lastBatchRun = {
-                    at: Date.now(),
-                    result: 'opened',
-                    message: 'Không có tiết nào cần điểm danh ngay'
-                };
-                api.state.recentLogs = [...(api.state.recentLogs || []), ...(api.logBuffer || [])].slice(-30);
-                await this.saveUserState(uid, api.state);
                 return {
                     success: true,
+                    dryRun,
                     teacher: identity,
                     state: pruneState(api.state),
                     message: 'Tất cả các lớp đã được điểm danh hoặc chưa đến giờ mở khoá.',
@@ -407,6 +468,7 @@ export class ClassHubService {
             const details: SubmitAttendanceResult[] = [];
             let successCount = 0;
             let skippedCount = 0;
+            let postponedCount = 0;
             let errorCount = 0;
 
             await runPool(
@@ -416,10 +478,29 @@ export class ClassHubService {
                         stoppedByBudget = true;
                         return;
                     }
-                    const res = await api!.submitAttendanceFlow(classItem, false, { dryRun });
+                    const res = await api!.submitAttendanceFlow(classItem, false, {
+                        dryRun,
+                        triggerSource,
+                        mode,
+                        acquireLock: dryRun
+                            ? undefined
+                            : (masterKey, meta) =>
+                                  acquireClassLock(adminDb, masterKey, {
+                                      uid,
+                                      teacherId: identity.id,
+                                      teacherName: identity.name,
+                                      role: meta.role
+                                  }),
+                        releaseLock: dryRun
+                            ? undefined
+                            : masterKey => releaseClassLock(adminDb, masterKey, uid)
+                    });
                     details.push(res);
                     if (res.status === 'success' || res.status === 'dry_run') {
                         successCount++;
+                    } else if (res.status === 'postponed') {
+                        postponedCount++;
+                        skippedCount++;
                     } else if (res.status === 'skipped' || res.status === 'done') {
                         skippedCount++;
                     } else {
@@ -432,28 +513,25 @@ export class ClassHubService {
                 }
             );
 
-            // Đóng dấu hoàn thành trong ngày nếu đã sau 16:15 giờ VN và không có tiết lỗi (3.8.11 markDailyDoneIfComplete)
-            if (!dryRun && errorCount === 0 && !stoppedByBudget) {
-                const vnParts = new Intl.DateTimeFormat('en-GB', {
-                    timeZone: 'Asia/Ho_Chi_Minh',
-                    hour: '2-digit',
-                    minute: '2-digit',
-                    hour12: false
-                }).format(new Date()).split(':');
-                const h = parseInt(vnParts[0], 10) || 0;
-                const m = parseInt(vnParts[1], 10) || 0;
-                if (h > 16 || (h === 16 && m >= 15)) {
+            // Đóng dấu hoàn thành trong ngày nếu đã sau 16:15 giờ VN, không có tiết lỗi và không có tiết đang hoãn lock
+            if (!dryRun && errorCount === 0 && postponedCount === 0 && !stoppedByBudget) {
+                if (isPastDailySweepVN()) {
                     api.state.lastRunDate = ymdVN();
                     api.log(`📅 Đã đóng dấu hoàn thành điểm danh cho ngày hôm nay (${api.state.lastRunDate}).`);
                 }
             }
 
-            api.state.runLockUntil = 0;
             if (!dryRun) {
+                api.state.runLockUntil = 0;
                 api.state.lastBatchRun = {
                     at: Date.now(),
-                    result: 'opened',
-                    message: `Chốt thành công ${successCount}/${myClasses.length} tiết`
+                    result: postponedCount > 0 ? 'postponed' : 'opened',
+                    message: `Chốt thành công ${successCount}/${myClasses.length} tiết${
+                        postponedCount > 0 ? ` (hoãn ${postponedCount} tiết tránh xung đột)` : ''
+                    }`,
+                    done: successCount,
+                    locked: postponedCount + Math.max(0, totalReadyCount - details.length),
+                    errors: errorCount
                 };
                 api.state.recentLogs = [...(api.state.recentLogs || []), ...(api.logBuffer || [])].slice(-30);
                 await this.saveUserState(uid, api.state);
@@ -469,12 +547,15 @@ export class ClassHubService {
                 dryRun,
                 teacher: identity,
                 state: pruneState(api.state),
-                message: `${modePrefix}Hoàn tất xử lý ${details.length}/${myClasses.length} tiết. Thành công: ${successCount}, Đã xong/Bỏ qua: ${skippedCount}, Lỗi: ${errorCount}${budgetNote}`,
+                message: `${modePrefix}Hoàn tất xử lý ${details.length}/${myClasses.length} tiết. Thành công: ${successCount}, Đã xong/Bỏ qua: ${skippedCount}${
+                    postponedCount > 0 ? ` (Hoãn tránh đụng độ: ${postponedCount})` : ''
+                }, Lỗi: ${errorCount}${budgetNote}`,
                 summary: {
                     total: myClasses.length,
                     processed: details.length,
                     successCount,
                     skippedCount,
+                    postponedCount,
                     errorCount,
                     stoppedByBudget,
                     dryRun
@@ -563,11 +644,19 @@ export class ClassHubService {
                 matched.sort((a, b) => a.startTs - b.startTs);
 
                 if (options.previewOnly) {
+                    const mappedItems = matched.map(m => ({
+                        id: m.id,
+                        date: m.date,
+                        dateYmd: m.date,
+                        label: m.label,
+                        role: getMyRole(m.entity, identity.id)
+                    }));
                     return {
                         success: true,
                         preview: true,
                         count: matched.length,
-                        items: matched.map(m => ({ id: m.id, date: m.date, label: m.label })),
+                        items: mappedItems,
+                        candidates: mappedItems,
                         teacher: identity,
                         logs: api.logBuffer
                     };
@@ -588,6 +677,9 @@ export class ClassHubService {
                     success: okCount === matched.length,
                     count: okCount,
                     totalFound: matched.length,
+                    totalCandidates: matched.length,
+                    skipped: 0,
+                    errors: matched.length - okCount,
                     teacher: identity,
                     state: pruneState(api.state),
                     logs: api.logBuffer

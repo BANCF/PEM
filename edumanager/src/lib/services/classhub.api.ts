@@ -8,13 +8,16 @@ import {
 } from './classhub/text';
 import {
     addDaysYmdVN,
+    extractClassDateYmd,
     getClassUnlockInfo,
+    ymdVN,
     type UnlockInfo
 } from './classhub/time';
 import {
     getClassKey,
     getClassLabel,
     getMyRole,
+    getUniqueInstructorIds,
     isDoneStatus,
     isExcludedByTeacherName,
     parseIdList,
@@ -23,6 +26,12 @@ import {
     type TeacherIdentity,
     type TeacherRole
 } from './classhub/identity';
+import {
+    getUnlockBufferMinutesForClass,
+    isPastDailySweepVN,
+    shouldAssistantDeferSheetLock,
+    type AcquireClassLockResult
+} from './classhub/multiTeacher';
 import {
     describeTransition,
     findViewerButtonAction,
@@ -64,13 +73,20 @@ export interface ScanOptions {
 
 export interface SubmitAttendanceOptions {
     dryRun?: boolean;
+    triggerSource?: 'manual' | 'in_class' | 'daily_1615' | 'cron';
+    mode?: 'auto' | 'manual';
+    acquireLock?: (
+        masterKey: string,
+        meta: { role: TeacherRole }
+    ) => Promise<AcquireClassLockResult>;
+    releaseLock?: (masterKey: string) => Promise<void>;
 }
 
 export interface SubmitAttendanceResult {
     success: boolean;
     skipped?: boolean;
     dryRun?: boolean;
-    status: 'success' | 'skipped' | 'done' | 'failed' | 'dry_run';
+    status: 'success' | 'skipped' | 'done' | 'failed' | 'dry_run' | 'postponed';
     class: string;
     label?: string;
     role?: TeacherRole;
@@ -80,11 +96,17 @@ export interface SubmitAttendanceResult {
     durationMs?: number;
     plan?: {
         role: TeacherRole;
+        isMultiTeacher: boolean;
+        instructorIds: string[];
+        otherTeachersStatus: Array<{ id: string; name: string; status: string; role: string }>;
         teacherRecordIds: string[];
         pendingTickIds: string[];
         willUnlockTeacherSheet: boolean;
         willLockTeacherSheet: boolean;
+        willDeferTeacherLock: boolean;
         willLockStudentSheet: boolean;
+        isHardClosedBySchool: boolean;
+        unlockBufferMinutes: number;
     };
 }
 
@@ -336,6 +358,7 @@ export class ClasshubAPI {
                       forceSync: Boolean(optionsOrForceSync.forceSync),
                       daysBack: optionsOrForceSync.daysBack ?? (optionsOrForceSync.forceSync ? 30 : CATCH_UP_DAYS),
                       daysAhead: optionsOrForceSync.daysAhead ?? 6,
+                      maxPages: optionsOrForceSync.maxPages,
                       singleFieldSubformId: optionsOrForceSync.singleFieldSubformId ?? null
                   };
 
@@ -452,17 +475,43 @@ export class ClasshubAPI {
 
         const startDateStr = addDaysYmdVN(-daysBack);
         const endDateStr = addDaysYmdVN(daysAhead);
+        const pageLimit = Math.max(1, Number(opts.maxPages) || 30);
         this.log(`📅 Dải ngày quét (VN): ${startDateStr} -> ${endDateStr}`);
 
         const allItems: any[] = [];
         const allFoundIds = new Set<string>();
         const failedTabs: string[] = [];
 
+        const extractArray = (obj: any): any[] => {
+            if (Array.isArray(obj)) {
+                if (
+                    obj.length > 0 &&
+                    (obj[0]?.class_schedule_slot_id || obj[0]?.class_hour_code || obj[0]?.study_class_id)
+                ) {
+                    return obj;
+                }
+                for (let i = 0; i < obj.length; i++) {
+                    const found = extractArray(obj[i]);
+                    if (found.length > 0) return found;
+                }
+            } else if (typeof obj === 'object' && obj !== null) {
+                for (const key of Object.keys(obj)) {
+                    if (key === 'html' || key === 'body') continue;
+                    const found = extractArray(obj[key]);
+                    if (found.length > 0) return found;
+                }
+            }
+            return [];
+        };
+
         for (const tab of uniqueTabs) {
             try {
                 const fieldSubformId = tab.id;
-                const ohkePrefix = tab.prefix;
+                let ohkePrefix = tab.prefix;
                 let dataQueryId: string | null = null;
+                let tabEnv: any = null;
+                let listCursor: string | null = null;
+                let totalFromHeader: number | null = null;
                 let tabItems: any[] = [];
                 let page = 0;
 
@@ -470,67 +519,37 @@ export class ClasshubAPI {
                 const modelName = modelNameForSubform(fieldSubformId);
                 const apiUrl = `/${this.tenantId}/appstart/classhub/${modelName}`;
 
+                // Tab Quá Khứ (152498 / x253B2_Model) dùng params null và phân trang mới -> cũ bằng _loadMorePage
+                const isPastTab = Number(fieldSubformId) === 152498 || modelName === 'x253B2_Model';
+                const tabParams = isPastTab
+                    ? { end_date: null, start_date: null }
+                    : { end_date: endDateStr, start_date: startDateStr };
+
                 const regexEntity = /data-entity=(['"])([\s\S]*?)\1/g;
 
-                while (true) {
-                    const payload = {
-                        ':exchange': { p2c: { end_date: endDateStr, start_date: startDateStr }, c2p: {} },
-                        ':field_subform_id': parseInt(String(fieldSubformId), 10),
-                        ':master_readonly': null,
-                        ':referrer': `${this.baseUrl}${baseUrl}`,
-                        arguments: [],
-                        data_query_id: dataQueryId,
-                        father_master_key: null,
-                        master_key: null,
-                        master_object_class_code: '',
-                        master_object_class_name: '',
-                        media: 'screen',
-                        ohke_prefix: ohkePrefix,
-                        page,
-                        params: { end_date: endDateStr, start_date: startDateStr }
-                    };
-
-                    const targetEndpoint =
-                        page === 0 ? apiUrl : `${apiUrl}?__ajax_page=${page}&page=${page}&p=${page}`;
-
-                    const res = await this.rpcCall(targetEndpoint, payload);
-                    if (res?.code === 'SESSION_EXPIRED') throw sessionExpired();
-                    if (res?.status === 'error' && res?.code?.startsWith('HTTP_')) {
-                        throw new Error(`API ${apiUrl} lỗi ${res.error} (Tab ${fieldSubformId}, trang ${page}).`);
-                    }
-
+                const parsePageResponse = (res: any, currentPage: number) => {
                     let pageItems: any[] = [];
                     let htmlStr = '';
+                    let hasMoreResult: boolean | null = null;
 
                     if (res && !res.isRawHtml && typeof res === 'object') {
-                        if (page === 0 && res.data_query_id) {
-                            dataQueryId = res.data_query_id;
+                        if (res.data_query_id) dataQueryId = res.data_query_id;
+                        if (res.data?.data_query_id) dataQueryId = res.data.data_query_id;
+
+                        const innerMeta = res.data?.data;
+                        if (innerMeta && innerMeta.list_cursor) listCursor = innerMeta.list_cursor;
+                        else if (res.list_cursor) listCursor = res.list_cursor;
+
+                        if (innerMeta && typeof innerMeta.has_more_result === 'boolean') {
+                            hasMoreResult = innerMeta.has_more_result;
+                        } else if (typeof res.has_more_result === 'boolean') {
+                            hasMoreResult = res.has_more_result;
                         }
 
-                        const extractArray = (obj: any): any[] => {
-                            if (Array.isArray(obj)) {
-                                if (
-                                    obj.length > 0 &&
-                                    (obj[0]?.class_schedule_slot_id || obj[0]?.class_hour_code || obj[0]?.study_class_id)
-                                ) {
-                                    return obj;
-                                }
-                                for (let i = 0; i < obj.length; i++) {
-                                    const found = extractArray(obj[i]);
-                                    if (found.length > 0) return found;
-                                }
-                            } else if (typeof obj === 'object' && obj !== null) {
-                                for (const key of Object.keys(obj)) {
-                                    if (key === 'html') continue;
-                                    const found = extractArray(obj[key]);
-                                    if (found.length > 0) return found;
-                                }
-                            }
-                            return [];
-                        };
-
                         pageItems = extractArray(res);
-                        if (pageItems.length === 0 && typeof res.html === 'string') {
+                        if (res.data && typeof res.data.body === 'string') {
+                            htmlStr = res.data.body;
+                        } else if (typeof res.html === 'string') {
                             htmlStr = res.html;
                         }
                     } else if (res?.html) {
@@ -538,25 +557,148 @@ export class ClasshubAPI {
                     }
 
                     if (htmlStr) {
-                        regexEntity.lastIndex = 0;
-                        let match: RegExpExecArray | null;
-                        while ((match = regexEntity.exec(htmlStr)) !== null) {
+                        const envScriptRe = /<script[^>]*type=["']application\/json["'][^>]*id=["']env-[^"']*["'][^>]*>([\s\S]*?)<\/script>/gi;
+                        let emEnv: RegExpExecArray | null;
+                        while ((emEnv = envScriptRe.exec(htmlStr)) !== null) {
                             try {
-                                const decodedStr = decodeOhkeJSON(match[2]);
-                                if (
-                                    !decodedStr.includes('class_schedule_slot_id') &&
-                                    !decodedStr.includes('class_hour_code') &&
-                                    !decodedStr.includes('master_key') &&
-                                    !decodedStr.includes('study_class_id')
-                                ) {
-                                    continue;
+                                const envObj = JSON.parse(emEnv[1]);
+                                if (envObj && (envObj.data_query_id || envObj.ohke_prefix)) {
+                                    tabEnv = envObj;
+                                    if (envObj.data_query_id) dataQueryId = envObj.data_query_id;
+                                    if (envObj.ohke_prefix) ohkePrefix = envObj.ohke_prefix;
                                 }
-                                const subEnt = JSON.parse(decodedStr);
-                                pageItems.push(subEnt);
                             } catch {
-                                // Ignore broken entity
+                                // Ignore broken env JSON
                             }
                         }
+
+                        if (!dataQueryId) {
+                            const mQuery =
+                                htmlStr.match(/name="data_query_id"\s+value="([^"]+)"/i) ||
+                                htmlStr.match(/"data_query_id"\s*:\s*"([^"]+)"/i);
+                            if (mQuery && mQuery[1]) dataQueryId = mQuery[1];
+                        }
+
+                        if (currentPage === 0) {
+                            const mCursor = htmlStr.match(/listCursor\s*:\s*['"]([^'"]+)['"]/i);
+                            if (mCursor && mCursor[1]) listCursor = mCursor[1];
+                            const mTotal = htmlStr.match(/data-total="(\d+)"/i);
+                            if (mTotal && mTotal[1]) totalFromHeader = parseInt(mTotal[1], 10);
+                        }
+
+                        if (pageItems.length === 0) {
+                            regexEntity.lastIndex = 0;
+                            let match: RegExpExecArray | null;
+                            while ((match = regexEntity.exec(htmlStr)) !== null) {
+                                try {
+                                    const decodedStr = decodeOhkeJSON(match[2]);
+                                    if (
+                                        !decodedStr.includes('class_schedule_slot_id') &&
+                                        !decodedStr.includes('class_hour_code') &&
+                                        !decodedStr.includes('master_key') &&
+                                        !decodedStr.includes('study_class_id')
+                                    ) {
+                                        continue;
+                                    }
+                                    const subEnt = JSON.parse(decodedStr);
+                                    pageItems.push(subEnt);
+                                } catch {
+                                    // Ignore broken entity
+                                }
+                            }
+                        }
+                    }
+
+                    return { pageItems, hasMoreResult };
+                };
+
+                while (true) {
+                    let payload: any;
+                    let targetEndpoint = apiUrl;
+                    let extraHeaders: Record<string, string> | undefined;
+
+                    if (page === 0) {
+                        payload = {
+                            ':exchange': { p2c: tabParams, c2p: {} },
+                            ':field_subform_id': parseInt(String(fieldSubformId), 10),
+                            ':master_readonly': null,
+                            ':referrer': `${this.baseUrl}${baseUrl}`,
+                            arguments: [],
+                            data_query_id: dataQueryId,
+                            father_master_key: null,
+                            master_key: null,
+                            master_object_class_code: '',
+                            master_object_class_name: '',
+                            media: 'screen',
+                            ohke_prefix: ohkePrefix,
+                            page: 0,
+                            params: tabParams
+                        };
+                    } else {
+                        // Giao thức phân trang _loadMorePage chuẩn 3.8.11 (giảm tải + đúng cursor)
+                        payload = Object.assign(
+                            {
+                                master_key: '',
+                                father_master_key: '',
+                                ohke_prefix: ohkePrefix,
+                                data_query_id: dataQueryId || '',
+                                filter_name: '',
+                                filter_data: '',
+                                filter_text: '',
+                                instructor_attendance_status: ''
+                            },
+                            tabEnv || {},
+                            {
+                                ':field_subform_id': parseInt(String(fieldSubformId), 10),
+                                ohke_prefix: (tabEnv && tabEnv.ohke_prefix) || ohkePrefix,
+                                data_query_id: dataQueryId || (tabEnv && tabEnv.data_query_id) || null,
+                                page
+                            }
+                        );
+                        if (listCursor) {
+                            payload[':list-cursor'] = listCursor;
+                        }
+                        extraHeaders = {
+                            'ohke-list-search': '1',
+                            'ohke-body-only': '1',
+                            'inno-json-body': '1'
+                        };
+                    }
+
+                    const res = await this.rpcCall(targetEndpoint, payload, extraHeaders);
+                    if (res?.code === 'SESSION_EXPIRED') throw sessionExpired();
+                    if (res?.status === 'error' && res?.code?.startsWith('HTTP_')) {
+                        throw new Error(`API ${apiUrl} lỗi ${res.error} (Tab ${fieldSubformId}, trang ${page}).`);
+                    }
+
+                    let { pageItems, hasMoreResult } = parsePageResponse(res, page);
+
+                    // Dự phòng cho Trang >= 1 nếu endpoint không dùng ohke-body-only
+                    if (pageItems.length === 0 && page >= 1 && totalFromHeader && tabItems.length < totalFromHeader) {
+                        const fallbackPayload: any = {
+                            ':exchange': { p2c: tabParams, c2p: {} },
+                            ':field_subform_id': parseInt(String(fieldSubformId), 10),
+                            ':master_readonly': null,
+                            ':referrer': `${this.baseUrl}${baseUrl}`,
+                            arguments: [],
+                            data_query_id: dataQueryId,
+                            father_master_key: null,
+                            master_key: null,
+                            master_object_class_code: '',
+                            master_object_class_name: '',
+                            media: 'screen',
+                            ohke_prefix: ohkePrefix,
+                            page,
+                            params: tabParams
+                        };
+                        if (listCursor) fallbackPayload[':list-cursor'] = listCursor;
+                        const fbRes = await this.rpcCall(`${apiUrl}?__ajax_page=${page}&page=${page}&p=${page}`, fallbackPayload, {
+                            'ohke-list-search': '1'
+                        });
+                        if (fbRes?.code === 'SESSION_EXPIRED') throw sessionExpired();
+                        const fbParsed = parsePageResponse(fbRes, page);
+                        pageItems = fbParsed.pageItems;
+                        hasMoreResult = fbParsed.hasMoreResult;
                     }
 
                     if (pageItems.length === 0) {
@@ -567,15 +709,16 @@ export class ClasshubAPI {
                     let isDuplicate = false;
                     if (pageItems.length > 0 && tabItems.length > 0) {
                         const firstItemKey =
+                            getClassKey(pageItems[0]) ||
                             pageItems[0].class_schedule_slot_id ||
-                            pageItems[0].master_key ||
-                            pageItems[0].id ||
                             pageItems[0].class_hour_code;
-                        const existingItem = tabItems.find(
-                            i =>
-                                (i.class_schedule_slot_id || i.master_key || i.id || i.class_hour_code) ===
-                                firstItemKey
-                        );
+                        const existingItem =
+                            firstItemKey &&
+                            tabItems.find(
+                                i =>
+                                    (getClassKey(i) || i.class_schedule_slot_id || i.class_hour_code) ===
+                                    firstItemKey
+                            );
                         if (existingItem) isDuplicate = true;
                     }
 
@@ -609,9 +752,31 @@ export class ClasshubAPI {
                         }
                     }
 
+                    // Dừng sớm thông minh trên Tab Quá Khứ (152498 / x253B2_Model) khi đã vượt quá mốc startDateStr
+                    if (isPastTab && startDateStr) {
+                        const pageDates = pageItems
+                            .map(i => extractClassDateYmd(i) || String(i.class_schedule_date || '').slice(0, 10))
+                            .filter(d => /^\d{4}-\d{2}-\d{2}$/.test(d));
+                        if (pageDates.length > 0 && pageDates.every(d => d < startDateStr)) {
+                            const oldestOnPage = pageDates[pageDates.length - 1];
+                            this.log(
+                                `⏹️ [API SCANNER] [Tab ${fieldSubformId}] Đã vượt mốc giới hạn lùi ${startDateStr} (trang ${page}, cũ nhất: ${oldestOnPage}). Dừng phân trang.`
+                            );
+                            break;
+                        }
+                    }
+
+                    if (hasMoreResult === false) {
+                        this.log(`✅ [API SCANNER] [Tab ${fieldSubformId}] Máy chủ báo hết trang (has_more_result=false).`);
+                        break;
+                    }
+                    if (totalFromHeader && tabItems.length >= totalFromHeader) {
+                        break;
+                    }
+
                     page++;
-                    if (page > 30) {
-                        this.log('⚠️ [API SCANNER] Đạt giới hạn 30 trang. Dừng an toàn.');
+                    if (page >= pageLimit) {
+                        this.log(`⚠️ [API SCANNER] Đạt giới hạn ${pageLimit} trang. Dừng an toàn.`);
                         break;
                     }
                     await delay(150);
@@ -637,11 +802,18 @@ export class ClasshubAPI {
     classifyAllClasses(
         apiItems: any[],
         bufferMinutes = 5,
-        options: { minDateYmd?: string | null; ignoreBlock?: boolean; ignoreCompletedCache?: boolean } = {}
+        options: {
+            minDateYmd?: string | null;
+            ignoreBlock?: boolean;
+            ignoreCompletedCache?: boolean;
+            mode?: 'auto' | 'manual';
+            isDailySweep?: boolean;
+            daysBack?: number;
+        } = {}
     ): ClassifyResult {
         const identity = this.getMyIdentity();
         const result = classifyClasses(apiItems, identity, this.state, bufferMinutes, options);
-        this.log(`📄 Phân loại 3.8.11: ${describeClassify(result)}.`);
+        this.log(`📄 Phân loại 3.8.11: ${describeClassify(result, options.daysBack)}.`);
         return result;
     }
 
@@ -817,19 +989,6 @@ export class ClasshubAPI {
         const classTag = [entity.class_name || entity.student_class_name, classHourCode].filter(Boolean).join('·') || masterKey;
         const clog = (msg: string) => this.log(`[${classTag}] ${msg}`);
 
-        const unlockInfo = getClassUnlockInfo(entity, 5);
-        if (!unlockInfo.isSafe) {
-            clog(`⏳ Tiết chưa đến giờ mở khoá (${unlockInfo.timeString}). Bỏ qua.`);
-            return {
-                success: true,
-                skipped: true,
-                status: 'skipped',
-                class: masterKey,
-                label,
-                reason: `Chưa đến giờ (Mở lúc ${unlockInfo.timeString})`
-            };
-        }
-
         const myIdentity = this.getMyIdentity();
         const myName = myIdentity.name;
         const myId = myIdentity.id;
@@ -844,26 +1003,71 @@ export class ClasshubAPI {
             };
         }
 
-        try {
-            const myRole = getMyRole(entity, myId);
-            const instructorIds = parseIdList(entity.instructor_site_ids);
-            if (myRole === 'none' || (myRole === 'unknown' && isExcludedByTeacherName(entity, myIdentity))) {
-                clog(`ℹ️ Tiết không có bạn trong danh sách GV (${instructorIds.join(', ') || 'khác tên'}). Bỏ qua.`);
-                markClassCompletedInState(this.state, masterKey);
+        const myRole = getMyRole(entity, myId);
+        const instructorIds = getUniqueInstructorIds(entity);
+        const isMultiTeacher = instructorIds.length > 1;
+        const mode = options.mode || 'auto';
+        const effectiveBuffer = getUnlockBufferMinutesForClass(entity, myRole, mode);
+        const unlockInfo = getClassUnlockInfo(entity, effectiveBuffer);
+
+        if (!unlockInfo.isSafe) {
+            const waitReason =
+                effectiveBuffer > 5
+                    ? `Chưa đến giờ (Trợ giảng trễ +${effectiveBuffer - 5}p tránh xung đột GV chính, mở lúc ${unlockInfo.timeString})`
+                    : `Chưa đến giờ (Mở lúc ${unlockInfo.timeString})`;
+            clog(`⏳ ${waitReason}. Bỏ qua.`);
+            return {
+                success: true,
+                skipped: true,
+                status: 'skipped',
+                class: masterKey,
+                label,
+                role: myRole,
+                reason: waitReason
+            };
+        }
+
+        if (myRole === 'none' || (myRole === 'unknown' && isExcludedByTeacherName(entity, myIdentity))) {
+            clog(`ℹ️ Tiết không có bạn trong danh sách GV (${instructorIds.join(', ') || 'khác tên'}). Bỏ qua.`);
+            markClassCompletedInState(this.state, masterKey);
+            return {
+                success: true,
+                skipped: true,
+                status: 'skipped',
+                class: masterKey,
+                label,
+                role: 'none',
+                reason: 'Tiết không có bạn trong danh sách GV'
+            };
+        }
+
+        let lockAcquired = false;
+        if (!options.dryRun && options.acquireLock) {
+            const lockRes = await options.acquireLock(masterKey, { role: myRole });
+            if (!lockRes.acquired) {
+                clog(
+                    `⏸️ Tiết [${masterKey}] đang được ${lockRes.holderName || 'đồng nghiệp'} xử lý (còn ~${
+                        lockRes.expiresInSec || 30
+                    }s). Hoãn sang lượt sau để tránh xung đột.`
+                );
                 return {
                     success: true,
                     skipped: true,
-                    status: 'skipped',
+                    status: 'postponed',
                     class: masterKey,
                     label,
-                    role: 'none',
-                    reason: 'Tiết không có bạn trong danh sách GV'
+                    role: myRole,
+                    reason: `Đang nhường ${lockRes.holderName || 'đồng nghiệp'} xử lý`,
+                    durationMs: Date.now() - startTime
                 };
             }
+            lockAcquired = true;
+        }
 
+        try {
             clog(`⚡ Đang xử lý điểm danh tiết [${classHourCode || masterKey}]${options.dryRun ? ' (CHẾ ĐỘ CHẠY THỬ DRY-RUN)' : ''}...`);
 
-            // ---- 1. TÌM BẢN GHI GV (chuẩn 3.8.11) ----
+            // ---- 1. TÌM BẢN GHI GV + ĐỌC TRẠNG THÁI LIVE SỔ GV ----
             const hunt = await this.huntTeacherRecords(masterKey, classItem?.sourceApi, n =>
                 clog(`🔄 [COLD SESSION RETRY] Chưa bắt được bản ghi GV nào. Chờ 800ms rồi thử lại (lần ${n})...`)
             );
@@ -871,6 +1075,30 @@ export class ClasshubAPI {
                 classUpdateTime = hunt.classUpdateTime;
                 currentEntity.update_time = classUpdateTime;
             }
+
+            let teacherSheetHtml = '';
+            let teacherSheetData: any = null;
+            let teacherSheetEnv: any = null;
+            try {
+                const teacherSheetRes = await this.rpcSheetViewer(TEACHER_SHEET_DOMAIN, masterKey);
+                teacherSheetHtml = (teacherSheetRes && teacherSheetRes.html) || '';
+                teacherSheetData =
+                    parseViewerJson(teacherSheetHtml, 'data').find(d => d && String(d.id) === String(masterKey)) ||
+                    parseViewerJson(teacherSheetHtml, 'data')[0] ||
+                    (teacherSheetRes && teacherSheetRes.data) ||
+                    null;
+                teacherSheetEnv = parseViewerJson(teacherSheetHtml, 'env')[0] || null;
+            } catch {
+                // Ignore preflight sheet viewer error; fallback to list entity
+            }
+
+            if (teacherSheetData) {
+                Object.assign(currentEntity, teacherSheetData);
+                if (teacherSheetData.update_time) classUpdateTime = teacherSheetData.update_time;
+            }
+            let isHardClosedBySchool = Boolean(
+                teacherSheetData && String(teacherSheetData.class_is_not_close) === '0'
+            );
 
             const allTeachers = hunt.records.map(rec => ({
                 rec,
@@ -897,10 +1125,9 @@ export class ClasshubAPI {
                 clog(
                     `🎯 Đã nhận diện ${targetTeachersToTick.length} bản ghi điểm danh của [${myId}] ${myName} (vai trò: ${
                         myRole === 'main' ? 'GV chính' : myRole === 'assistant' ? 'GV phụ' : 'chưa rõ'
-                    }).`
+                    }${isMultiTeacher ? `, lớp ${instructorIds.length} GV` : ''}).`
                 );
             } else if (allTeachers.length > 0) {
-                // Chuẩn 3.8.11: không tick bừa cho người khác, nhưng vẫn chốt sổ
                 clog(
                     `⚠️ KHÔNG nhận ra bản ghi của [${myId}] ${myName} trong ${allTeachers.length} bản ghi GV. Bỏ qua bước tick cá nhân, vẫn chốt sổ.`
                 );
@@ -911,17 +1138,40 @@ export class ClasshubAPI {
             const pendingTeachersToTick = targetTeachersToTick.filter(t => !isDoneStatus(t.status));
 
             const masterTeacherStatus = String(
-                entity.instructor_attendance_status || entity.instructor_attendance_sheet_status || ''
+                currentEntity.instructor_attendance_status || currentEntity.instructor_attendance_sheet_status || ''
             ).toUpperCase();
             const isMasterLocked = masterTeacherStatus.includes('ACCEPTED');
-            let studentStatus = String(entity.attendance_sheet_status || '').toUpperCase();
+            let studentStatus = String(currentEntity.attendance_sheet_status || '').toUpperCase();
             let isStudentLocked = studentStatus.includes('ACCEPTED');
 
-            // Đã tick xong + Sổ GV đã khóa + (GV phụ hoặc sổ HS đã khoá) -> lướt qua an toàn (3.8.11 L1028)
-            if (pendingTeachersToTick.length === 0 && isMasterLocked && (myRole !== 'main' || isStudentLocked)) {
-                clog(`✅ Lớp đã hoàn tất điểm danh. Lướt qua an toàn!`);
+            const classDateYmd =
+                extractClassDateYmd(currentEntity) || String(currentEntity.class_schedule_date || '').slice(0, 10);
+            const isCatchUp = Boolean(classDateYmd && classDateYmd < ymdVN());
+            const isDailySweep = options.triggerSource === 'daily_1615' || isPastDailySweepVN();
+
+            const deferLockDecision = shouldAssistantDeferSheetLock({
+                role: myRole,
+                isMultiTeacher,
+                wasMasterLocked: isMasterLocked,
+                allTeacherRecords: allTeachers,
+                triggerSource: options.triggerSource,
+                isCatchUp,
+                isDailySweep
+            });
+
+            // Đã tick xong + (Sổ GV đã khóa hoặc đang nhường GV chính) + (GV phụ hoặc sổ HS đã khoá) -> lướt qua
+            if (
+                pendingTeachersToTick.length === 0 &&
+                (isMasterLocked || deferLockDecision.defer) &&
+                (myRole !== 'main' || isStudentLocked)
+            ) {
+                if (deferLockDecision.defer) {
+                    clog(`⏳ Bạn đã tick sẵn và đang nhường GV chính chốt Sổ GV trong tiết. Bỏ qua.`);
+                } else {
+                    clog(`✅ Lớp đã hoàn tất điểm danh. Lướt qua an toàn!`);
+                    markClassCompletedInState(this.state, masterKey);
+                }
                 const durationMs = Date.now() - startTime;
-                markClassCompletedInState(this.state, masterKey);
                 return {
                     success: true,
                     skipped: true,
@@ -929,29 +1179,55 @@ export class ClasshubAPI {
                     class: masterKey,
                     label,
                     role: myRole,
-                    reason: 'Đã hoàn tất điểm danh từ trước',
+                    isCatchUp,
+                    reason: deferLockDecision.defer
+                        ? deferLockDecision.reason
+                        : 'Đã hoàn tất điểm danh từ trước',
                     durationMs
                 };
             } else if (pendingTeachersToTick.length === 0 && targetTeachersToTick.length > 0) {
                 clog(`✅ Bạn ĐÃ CÓ MẶT từ trước. Bỏ qua bước Tick cá nhân.`);
             }
 
+            const otherTeachersStatus = allTeachers
+                .filter(t => !t.isMine)
+                .map(t => ({
+                    id: t.id,
+                    name: decodeOhkeText(
+                        t.rec.full_name || t.rec.name || t.rec.__study_instructor_code || 'Đồng giảng viên'
+                    ),
+                    status: t.status,
+                    role: decodeOhkeText(t.rec.__hrm_activity_type_code || t.rec.hrm_activity_type_code || '')
+                }));
+
             // Nếu là chế độ DRY-RUN -> dừng tại đây và trả về kế hoạch chi tiết, KHÔNG gửi bất kỳ lệnh ghi nào
             if (options.dryRun) {
                 const plan = {
                     role: myRole,
+                    isMultiTeacher,
+                    instructorIds,
+                    otherTeachersStatus,
                     teacherRecordIds: targetTeachersToTick.map(t => t.id),
                     pendingTickIds: pendingTeachersToTick.map(t => t.id),
-                    willUnlockTeacherSheet: pendingTeachersToTick.length > 0 && isMasterLocked,
-                    willLockTeacherSheet: !isMasterLocked || (pendingTeachersToTick.length > 0 && isMasterLocked),
-                    willLockStudentSheet: !isStudentLocked && myRole !== 'assistant'
+                    willUnlockTeacherSheet:
+                        pendingTeachersToTick.length > 0 && isMasterLocked && !isHardClosedBySchool,
+                    willLockTeacherSheet:
+                        !isHardClosedBySchool &&
+                        !deferLockDecision.defer &&
+                        (!isMasterLocked || (pendingTeachersToTick.length > 0 && isMasterLocked)),
+                    willDeferTeacherLock: deferLockDecision.defer,
+                    willLockStudentSheet: !isHardClosedBySchool && !isStudentLocked && myRole !== 'assistant',
+                    isHardClosedBySchool,
+                    unlockBufferMinutes: effectiveBuffer
                 };
                 clog(
-                    `🧪 [DRY-RUN] Kế hoạch: Vai trò=${myRole}, Bản ghi GV=[${plan.teacherRecordIds.join(',') || 'trống'}], Cần tick=[${
-                        plan.pendingTickIds.join(',') || 'không'
-                    }], Mở khoá sổ GV=${plan.willUnlockTeacherSheet}, Chốt sổ GV=${plan.willLockTeacherSheet}, Chốt sổ HS=${
-                        plan.willLockStudentSheet
-                    }`
+                    `🧪 [DRY-RUN] Kế hoạch: Vai trò=${myRole}${isMultiTeacher ? ` (${instructorIds.length} GV, buffer +${effectiveBuffer}p)` : ''}, Bản ghi GV=[${
+                        plan.teacherRecordIds.join(',') || 'trống'
+                    }], Cần tick=[${plan.pendingTickIds.join(',') || 'không'}], Mở khoá Sổ GV=${
+                        plan.willUnlockTeacherSheet
+                    }, Khoá lại Sổ GV=${plan.willLockTeacherSheet}${
+                        plan.willDeferTeacherLock ? ' (Nhường GV chính)' : ''
+                    }, Chốt Sổ HS=${plan.willLockStudentSheet}, Đóng cứng=${plan.isHardClosedBySchool}`
                 );
                 return {
                     success: true,
@@ -960,9 +1236,31 @@ export class ClasshubAPI {
                     class: masterKey,
                     label,
                     role: myRole,
-                    reason: `Dry-Run OK (Tick: ${plan.pendingTickIds.length}, Chốt GV: ${plan.willLockTeacherSheet ? 'Có' : 'Không'}, Chốt HS: ${plan.willLockStudentSheet ? 'Có' : 'Không'})`,
+                    isCatchUp,
+                    reason: `Dry-Run OK (Tick: ${plan.pendingTickIds.length}, Mở khoá GV: ${
+                        plan.willUnlockTeacherSheet ? 'Có' : 'Không'
+                    }, Khoá GV: ${plan.willLockTeacherSheet ? 'Có' : plan.willDeferTeacherLock ? 'Nhường' : 'Không'}, Chốt HS: ${
+                        plan.willLockStudentSheet ? 'Có' : 'Không'
+                    })`,
                     durationMs: Date.now() - startTime,
                     plan
+                };
+            }
+
+            if (
+                isHardClosedBySchool &&
+                (pendingTeachersToTick.length > 0 || !isMasterLocked || (!isStudentLocked && myRole !== 'assistant'))
+            ) {
+                clog(`⛔ Tiết [${classHourCode || masterKey}] đã bị nhà trường đóng sổ cứng (class_is_not_close=0). Dừng an toàn.`);
+                return {
+                    success: false,
+                    status: 'failed',
+                    class: masterKey,
+                    label,
+                    role: myRole,
+                    isCatchUp,
+                    error: 'Tiết đã bị nhà trường đóng sổ cứng (class_is_not_close=0)',
+                    durationMs: Date.now() - startTime
                 };
             }
 
@@ -970,158 +1268,271 @@ export class ClasshubAPI {
             let didUnlockMaster = false;
             let tickFailed = false;
 
-            // ---- 2. SỔ GV ĐÃ KHOÁ MÀ MÌNH CHƯA TICK -> MỞ KHOÁ (chuẩn 3.8.11 L1043) ----
+            // ---- 2. SỔ GV ĐÃ KHOÁ MÀ MÌNH CHƯA TICK -> MỞ KHOÁ CHUẨN (Entity + Env từ x35FD3_Viewer) ----
             if (pendingTeachersToTick.length > 0 && isMasterLocked) {
                 clog(`🔓 Sổ GV đã khoá nhưng bạn CHƯA điểm danh -> MỞ KHOÁ để điểm danh, xong sẽ khoá lại...`);
                 const exactTransitionEndpoint = classItem?.sourceApi
                     ? classItem.sourceApi.replace('_Model', '_jsonPostTransition')
                     : 'x35FD2_jsonPostTransition';
                 const unlockPayload = {
-                    id: String(masterKey),
-                    field_name: 'instructor_attendance_status',
-                    begin_state: 'INSTRUCTOR_ATTENDANCE_SHEET_STATUS_ACCEPTED',
-                    end_state: 'INSTRUCTOR_ATTENDANCE_SHEET_STATUS_PENDING',
-                    is_reversal: 0,
-                    update_time: classUpdateTime
-                };
-                let resUnlock = await this.rpcCall(exactTransitionEndpoint, unlockPayload);
-                if (!resUnlock || resUnlock.type === 'error') {
-                    resUnlock = await this.rpcCall('x35FD3_jsonPostTransition', unlockPayload);
-                }
-                clog(
-                    transitionReached(resUnlock, unlockPayload.end_state)
-                        ? `  ├─ ✔️ Đã mở khóa sổ GV (PENDING).`
-                        : `  ├─ ⚠️ Mở khoá sổ GV chưa được xác nhận (${describeTransition(resUnlock)}).`
-                );
-
-                didUnlockMaster = true;
-                currentEntity.instructor_attendance_status = 'INSTRUCTOR_ATTENDANCE_SHEET_STATUS_PENDING';
-                if (currentEntity.status) currentEntity.status = 'INSTRUCTOR_ATTENDANCE_SHEET_STATUS_PENDING';
-                await delay(500);
-
-                // Đọc lại bản ghi GV lấy update_time mới (chống lỗi ERR_ACS_STATE_CHANGED)
-                const fresh = await this.huntTeacherRecords(masterKey, classItem?.sourceApi);
-                if (fresh.classUpdateTime) classUpdateTime = fresh.classUpdateTime;
-                for (const pt of pendingTeachersToTick) {
-                    const fr = fresh.records.find(r => String(r.id) === pt.id);
-                    if (fr) {
-                        pt.update_time = fr.update_time || pt.update_time;
-                        pt.status = fr.status || pt.status;
-                    }
-                }
-            }
-
-            // ---- 3. TICK CÓ MẶT CHO MÌNH (chuẩn 3.8.11 L1077) ----
-            for (const t of pendingTeachersToTick) {
-                let tBeginState = t.status;
-                if (!tBeginState || !tBeginState.includes('INSTRUCTOR_ATTENDANCE_STATUS_')) {
-                    tBeginState = 'INSTRUCTOR_ATTENDANCE_STATUS_NO_ATTENDANCE';
-                }
-
-                clog(`⏳ [Bước 1] Tick Có mặt GV (ID: ${t.id})...`);
-                const payloadTeacherTick = {
-                    id: parseInt(t.id, 10),
-                    field_name: 'status',
-                    begin_state: tBeginState,
-                    to_state: 'INSTRUCTOR_ATTENDANCE_STATUS_PRESENT',
-                    end_state: 'INSTRUCTOR_ATTENDANCE_STATUS_PRESENT',
-                    is_reversal: 0,
-                    update_time: t.update_time,
-                    mode: 'V',
-                    entity: { id: parseInt(t.id, 10), status: tBeginState },
-                    env: { id: parseInt(t.id, 10), master_key: String(masterKey), father_master_key: String(masterKey) }
-                };
-
-                try {
-                    const res1 = await this.rpcCall(TEACHER_LIST_DOMAIN + 'jsonPostTransition', payloadTeacherTick);
-                    if (res1 && res1.type === 'success') {
-                        clog(`  ├─ ✔️ Tick Có mặt thành công cho bản ghi ${t.id}.`);
-                    } else {
-                        tickFailed = true;
-                        const code = res1?.code || res1?.message || 'Unknown';
-                        clog(
-                            /DENIED|READ_ONLY/.test(code)
-                                ? `  ├─ ⚠️ Bản ghi ${t.id} bị từ chối quyền (${code}).`
-                                : `  ├─ ❌ Không thể Tick cá nhân (Code: ${code})`
-                        );
-                    }
-                } catch {
-                    tickFailed = true;
-                }
-            }
-
-            // ---- 4. LÀM MỚI update_time CỦA TIẾT TRƯỚC KHI CHỐT (chuẩn 3.8.11 L1110) ----
-            let classFreshUpdateTime = classUpdateTime;
-            let teacherOhkePrefix: string | null = null;
-            let teacherDataQueryId: string | null = null;
-            try {
-                const exactViewerEndpoint = classItem?.sourceApi
-                    ? classItem.sourceApi.replace('_Model', '_Viewer')
-                    : 'x35FD2_Viewer';
-                const resRefreshMaster = await this.rpcCall(exactViewerEndpoint, { id: String(masterKey) });
-                if (resRefreshMaster && resRefreshMaster.data && resRefreshMaster.data.update_time) {
-                    classFreshUpdateTime = resRefreshMaster.data.update_time;
-                }
-                if (resRefreshMaster && resRefreshMaster.html) {
-                    const sheet = parseViewerJson(resRefreshMaster.html, 'data').find(
-                        d => d && String(d.id) === String(masterKey)
-                    );
-                    const viewerEnv = parseViewerJson(resRefreshMaster.html, 'env')[0];
-                    const mTime = resRefreshMaster.html.match(/(?:data-update-time|update_time)="([^"]+)"/i);
-                    if (sheet && sheet.update_time) classFreshUpdateTime = sheet.update_time;
-                    else if (mTime && mTime[1]) classFreshUpdateTime = mTime[1];
-                    const mPrefix = resRefreshMaster.html.match(/name="ohke_prefix"\s*value="([^"]+)"/i);
-                    const mQuery = resRefreshMaster.html.match(/name="data_query_id"\s*value="([^"]+)"/i);
-                    teacherOhkePrefix = (mPrefix && mPrefix[1]) || (viewerEnv && viewerEnv.ohke_prefix) || null;
-                    teacherDataQueryId = (mQuery && mQuery[1]) || (viewerEnv && viewerEnv.data_query_id) || null;
-                }
-            } catch {
-                // Ignore viewer refresh error
-            }
-
-            const teacherMockEnv2: any = { id: String(masterKey), master_key: String(masterKey) };
-            if (teacherOhkePrefix) teacherMockEnv2.ohke_prefix = teacherOhkePrefix;
-            if (teacherDataQueryId) teacherMockEnv2.data_query_id = teacherDataQueryId;
-
-            // ---- 5. CHỐT SỔ GV (x35FD3 -> dự phòng x24F76; luôn chốt, kể cả GV phụ - 3.8.11 L1135) ----
-            if (wasMasterLocked && !didUnlockMaster) {
-                clog(`✅ Sổ GV đã chốt sẵn từ trước.`);
-            } else {
-                clog(`⏳ [Bước 2] Chốt sổ Giáo viên (ACCEPTED)...`);
-                const payloadApi2 = {
                     id: parseInt(masterKey, 10) || masterKey,
                     field_name: 'instructor_attendance_status',
-                    begin_state:
-                        currentEntity.instructor_attendance_status || 'INSTRUCTOR_ATTENDANCE_SHEET_STATUS_PENDING',
-                    to_state: 'INSTRUCTOR_ATTENDANCE_SHEET_STATUS_ACCEPTED',
-                    end_state: 'INSTRUCTOR_ATTENDANCE_SHEET_STATUS_ACCEPTED',
+                    begin_state: 'INSTRUCTOR_ATTENDANCE_SHEET_STATUS_ACCEPTED',
+                    to_state: 'INSTRUCTOR_ATTENDANCE_SHEET_STATUS_PENDING',
+                    end_state: 'INSTRUCTOR_ATTENDANCE_SHEET_STATUS_PENDING',
                     is_reversal: 0,
-                    update_time: classFreshUpdateTime || currentEntity.update_time,
                     mode: 'V',
-                    entity: currentEntity,
-                    env: teacherMockEnv2
+                    update_time: (teacherSheetData && teacherSheetData.update_time) || classUpdateTime,
+                    entity: teacherSheetData || currentEntity || { id: String(masterKey) },
+                    env: {
+                        ...(teacherSheetEnv || {}),
+                        id: String(masterKey),
+                        master_key: String(masterKey),
+                        father_master_key: String(masterKey)
+                    }
                 };
-                try {
-                    let res2 = await this.rpcCall('x35FD3_jsonPostTransition', payloadApi2);
-                    if (!res2 || res2.type !== 'success') {
-                        res2 = await this.rpcCall('x24F76_jsonPostTransition', payloadApi2);
+
+                let resUnlock = await this.rpcCall(TEACHER_SHEET_DOMAIN + 'jsonPostTransition', unlockPayload);
+                if (!transitionReached(resUnlock, unlockPayload.end_state)) {
+                    resUnlock = await this.rpcCall(exactTransitionEndpoint, unlockPayload);
+                }
+                if (!transitionReached(resUnlock, unlockPayload.end_state)) {
+                    resUnlock = await this.rpcCall(TEACHER_LIST_DOMAIN + 'jsonPostTransition', unlockPayload);
+                }
+
+                let unlockVerified = transitionReached(resUnlock, unlockPayload.end_state);
+                if (!unlockVerified) {
+                    try {
+                        const afterUnlockRes = await this.rpcSheetViewer(TEACHER_SHEET_DOMAIN, masterKey);
+                        const afterData =
+                            (afterUnlockRes?.html &&
+                                (parseViewerJson(afterUnlockRes.html, 'data').find(
+                                    d => d && String(d.id) === String(masterKey)
+                                ) ||
+                                    parseViewerJson(afterUnlockRes.html, 'data')[0])) ||
+                            afterUnlockRes?.data;
+                        if (afterData) {
+                            Object.assign(currentEntity, afterData);
+                            if (String(afterData.class_is_not_close) === '0') {
+                                isHardClosedBySchool = true;
+                            }
+                            if (
+                                String(afterData.instructor_attendance_status || '').toUpperCase().includes('PENDING')
+                            ) {
+                                unlockVerified = true;
+                            }
+                        }
+                    } catch {
+                        // Ignore check error
                     }
-                    if (res2 && res2.type === 'success') {
-                        clog(
-                            transitionReached(res2, payloadApi2.end_state)
-                                ? `  ├─ ✔️ Chốt sổ GV thành công!`
-                                : `  ├─ ⚠️ Máy chủ báo success nhưng sổ GV là ${res2.data && res2.data.status}.`
-                        );
-                    } else {
-                        clog(`  ├─ ⚠️ Không thể chốt sổ GV (Code: ${res2?.code || 'Unknown'})`);
+                }
+
+                if (!unlockVerified) {
+                    tickFailed = true;
+                    clog(
+                        `  ├─ ❌ Không thể mở khoá Sổ GV (${describeTransition(resUnlock)})${
+                            isHardClosedBySchool ? ' - tiết đã đóng sổ cứng' : ''
+                        }. Bỏ qua bước Tick để tránh lỗi.`
+                    );
+                } else {
+                    clog(`  ├─ ✔️ Đã mở khóa Sổ GV (PENDING).`);
+                    didUnlockMaster = true;
+                    currentEntity.instructor_attendance_status = 'INSTRUCTOR_ATTENDANCE_SHEET_STATUS_PENDING';
+                    if (currentEntity.status) currentEntity.status = 'INSTRUCTOR_ATTENDANCE_SHEET_STATUS_PENDING';
+                    await delay(400);
+
+                    // Đọc lại bản ghi GV lấy update_time mới (chống lỗi ERR_ACS_STATE_CHANGED)
+                    const fresh = await this.huntTeacherRecords(masterKey, classItem?.sourceApi);
+                    if (fresh.classUpdateTime) classUpdateTime = fresh.classUpdateTime;
+                    for (const pt of pendingTeachersToTick) {
+                        const fr = fresh.records.find(r => String(r.id) === pt.id);
+                        if (fr) {
+                            pt.update_time = fr.update_time || pt.update_time;
+                            pt.status = fr.status || pt.status;
+                        }
                     }
-                    if (res2 && res2.data) Object.assign(currentEntity, res2.data);
-                } catch (e2: any) {
-                    clog(`  ├─ ❌ Lỗi khi Chốt sổ GV: ${e2.message}`);
                 }
             }
 
-            // ---- 6. CHỐT HỌC SINH (3-TIER TUẦN TỰ - chuẩn 3.8.11 L1166) ----
+            let classFreshUpdateTime = classUpdateTime;
+            const lockTeacherSheetWithVerify = async (): Promise<boolean> => {
+                for (let lockAttempt = 0; lockAttempt < 2; lockAttempt++) {
+                    let freshSheetData: any = null;
+                    let freshEnv: any = null;
+                    try {
+                        const resTeacherSheet = await this.rpcSheetViewer(TEACHER_SHEET_DOMAIN, masterKey);
+                        if (resTeacherSheet?.html) {
+                            freshSheetData =
+                                parseViewerJson(resTeacherSheet.html, 'data').find(
+                                    d => d && String(d.id) === String(masterKey)
+                                ) ||
+                                parseViewerJson(resTeacherSheet.html, 'data')[0] ||
+                                null;
+                            freshEnv = parseViewerJson(resTeacherSheet.html, 'env')[0] || null;
+                        }
+                        if (!freshSheetData && resTeacherSheet?.data) freshSheetData = resTeacherSheet.data;
+                    } catch {
+                        // Ignore viewer refresh error
+                    }
+
+                    if (freshSheetData) {
+                        Object.assign(currentEntity, freshSheetData);
+                        if (freshSheetData.update_time) classFreshUpdateTime = freshSheetData.update_time;
+                        if (String(freshSheetData.class_is_not_close) === '0') {
+                            isHardClosedBySchool = true;
+                        }
+                        if (
+                            String(freshSheetData.instructor_attendance_status || '').toUpperCase().includes('ACCEPTED')
+                        ) {
+                            clog(`  ├─ ✔️ Sổ GV đã được chốt ACCEPTED.`);
+                            return true;
+                        }
+                    }
+
+                    const teacherEnv: any = {
+                        ...(freshEnv || {}),
+                        id: String(masterKey),
+                        master_key: String(masterKey),
+                        father_master_key: String(masterKey)
+                    };
+
+                    const payloadApi2 = {
+                        id: parseInt(masterKey, 10) || masterKey,
+                        field_name: 'instructor_attendance_status',
+                        begin_state:
+                            currentEntity.instructor_attendance_status || 'INSTRUCTOR_ATTENDANCE_SHEET_STATUS_PENDING',
+                        to_state: 'INSTRUCTOR_ATTENDANCE_SHEET_STATUS_ACCEPTED',
+                        end_state: 'INSTRUCTOR_ATTENDANCE_SHEET_STATUS_ACCEPTED',
+                        is_reversal: 0,
+                        update_time: classFreshUpdateTime || currentEntity.update_time,
+                        mode: 'V',
+                        entity: currentEntity,
+                        env: teacherEnv
+                    };
+
+                    try {
+                        let res2 = await this.rpcCall(TEACHER_SHEET_DOMAIN + 'jsonPostTransition', payloadApi2);
+                        if (!transitionReached(res2, payloadApi2.end_state) && classItem?.sourceApi) {
+                            res2 = await this.rpcCall(
+                                classItem.sourceApi.replace('_Model', '_jsonPostTransition'),
+                                payloadApi2
+                            );
+                        }
+                        if (!transitionReached(res2, payloadApi2.end_state)) {
+                            res2 = await this.rpcCall(TEACHER_LIST_DOMAIN + 'jsonPostTransition', payloadApi2);
+                        }
+                        if (res2?.data) Object.assign(currentEntity, res2.data);
+
+                        if (transitionReached(res2, payloadApi2.end_state)) {
+                            clog(`  ├─ ✔️ Chốt sổ GV thành công!`);
+                            return true;
+                        }
+
+                        const verifySheet = await this.rpcSheetViewer(TEACHER_SHEET_DOMAIN, masterKey);
+                        const verifyData =
+                            (verifySheet?.html &&
+                                (parseViewerJson(verifySheet.html, 'data').find(
+                                    d => d && String(d.id) === String(masterKey)
+                                ) ||
+                                    parseViewerJson(verifySheet.html, 'data')[0])) ||
+                            verifySheet?.data;
+                        if (
+                            verifyData &&
+                            String(verifyData.instructor_attendance_status || '').toUpperCase().includes('ACCEPTED')
+                        ) {
+                            Object.assign(currentEntity, verifyData);
+                            clog(`  ├─ ✔️ [API Check] Xác nhận Sổ GV đã ở trạng thái ACCEPTED.`);
+                            return true;
+                        }
+
+                        if (lockAttempt === 0) {
+                            clog(
+                                `  ├─ ⚠️ Khoá Sổ GV lần 1 chưa xác nhận (${describeTransition(
+                                    res2
+                                )}). Đọc lại phiên bản mới và khoá lại...`
+                            );
+                            await delay(400);
+                        } else {
+                            clog(`  ├─ ❌ Không thể khoá Sổ GV (${describeTransition(res2)}).`);
+                        }
+                    } catch (e2: any) {
+                        clog(`  ├─ ❌ Lỗi khi Chốt sổ GV: ${e2.message}`);
+                    }
+                }
+                return false;
+            };
+
+            // ---- 3 + 4/5. TICK CÓ MẶT CHO MÌNH & BẮT BUỘC KHOÁ LẠI NẾU ĐÃ MỞ ----
+            let teacherLockOk = true;
+            try {
+                if (!tickFailed) {
+                    for (const t of pendingTeachersToTick) {
+                        if (isDoneStatus(t.status)) continue;
+                        let tBeginState = t.status;
+                        if (!tBeginState || !tBeginState.includes('INSTRUCTOR_ATTENDANCE_STATUS_')) {
+                            tBeginState = 'INSTRUCTOR_ATTENDANCE_STATUS_NO_ATTENDANCE';
+                        }
+
+                        clog(`⏳ [Bước 1] Tick Có mặt GV (ID: ${t.id})...`);
+                        const payloadTeacherTick = {
+                            id: parseInt(t.id, 10),
+                            field_name: 'status',
+                            begin_state: tBeginState,
+                            to_state: 'INSTRUCTOR_ATTENDANCE_STATUS_PRESENT',
+                            end_state: 'INSTRUCTOR_ATTENDANCE_STATUS_PRESENT',
+                            is_reversal: 0,
+                            update_time: t.update_time,
+                            mode: 'V',
+                            entity: { id: parseInt(t.id, 10), status: tBeginState },
+                            env: {
+                                id: parseInt(t.id, 10),
+                                master_key: String(masterKey),
+                                father_master_key: String(masterKey)
+                            }
+                        };
+
+                        try {
+                            const res1 = await this.rpcCall(
+                                TEACHER_LIST_DOMAIN + 'jsonPostTransition',
+                                payloadTeacherTick
+                            );
+                            if (res1 && res1.type === 'success') {
+                                clog(`  ├─ ✔️ Tick Có mặt thành công cho bản ghi ${t.id}.`);
+                            } else {
+                                tickFailed = true;
+                                const code = res1?.code || res1?.message || 'Unknown';
+                                clog(
+                                    /DENIED|READ_ONLY/.test(code)
+                                        ? `  ├─ ⚠️ Bản ghi ${t.id} bị từ chối quyền (${code}).`
+                                        : `  ├─ ❌ Không thể Tick cá nhân (Code: ${code})`
+                                );
+                            }
+                        } catch {
+                            tickFailed = true;
+                        }
+                    }
+                }
+            } finally {
+                if (didUnlockMaster) {
+                    clog(`⏳ [Bước 2] Khoá lại Sổ Giáo viên (ACCEPTED) sau khi mở khoá...`);
+                    teacherLockOk = await lockTeacherSheetWithVerify();
+                }
+            }
+
+            if (!didUnlockMaster) {
+                if (deferLockDecision.defer) {
+                    clog(`⏳ ${deferLockDecision.reason}`);
+                    teacherLockOk = true;
+                } else if (wasMasterLocked) {
+                    clog(`✅ Sổ GV đã chốt sẵn từ trước.`);
+                    teacherLockOk = true;
+                } else {
+                    clog(`⏳ [Bước 2] Chốt sổ Giáo viên (ACCEPTED)...`);
+                    teacherLockOk = await lockTeacherSheetWithVerify();
+                }
+            }
+
+            // ---- 6. CHỐT HỌC SINH (3-TIER TUẦN TỰ - dùng rpcSheetViewer x35FD2_ chuẩn) ----
             studentStatus = String(currentEntity.attendance_sheet_status || '').toUpperCase();
             isStudentLocked = studentStatus.includes('ACCEPTED');
             const isCoTeacher = myRole === 'assistant';
@@ -1132,7 +1543,7 @@ export class ClasshubAPI {
                 clog(`✅ Sổ Học sinh đã khóa từ trước. Bỏ qua bước chốt Học sinh.`);
                 isTrulySuccess = true;
             } else if (isCoTeacher) {
-                clog(`✅ Bạn là GV phụ (Co-teacher), không có quyền chốt Học sinh. Bỏ qua!`);
+                clog(`✅ Bạn là GV phụ (Co-teacher), không chốt Sổ Học sinh. Bỏ qua!`);
                 isTrulySuccess = true;
             } else {
                 const checkModes = [
@@ -1142,11 +1553,11 @@ export class ClasshubAPI {
                 ];
                 if (isLessonZero) checkModes.shift();
 
-                for (const mode of checkModes) {
-                    clog(`🔄 Đang thử chốt Học sinh theo: [${mode.name}]...`);
+                for (const checkMode of checkModes) {
+                    clog(`🔄 Đang thử chốt Học sinh theo: [${checkMode.name}]...`);
 
                     try {
-                        await this.rpcCall(mode.endpoint, { id: String(masterKey) });
+                        await this.rpcCall(checkMode.endpoint, { id: String(masterKey) });
                     } catch {
                         // Ignore bttAction error
                     }
@@ -1158,12 +1569,13 @@ export class ClasshubAPI {
                     };
 
                     try {
-                        const resRefresh = await this.rpcCall('x35FD2_Viewer', { id: String(masterKey) });
+                        const resRefresh = await this.rpcSheetViewer(STUDENT_SHEET_DOMAIN, masterKey);
                         if (resRefresh) {
                             if (resRefresh.html) {
-                                const viewerData = parseViewerJson(resRefresh.html, 'data').find(
-                                    d => d && String(d.id) === String(masterKey)
-                                );
+                                const viewerData =
+                                    parseViewerJson(resRefresh.html, 'data').find(
+                                        d => d && String(d.id) === String(masterKey)
+                                    ) || parseViewerJson(resRefresh.html, 'data')[0];
                                 const viewerEnv = parseViewerJson(resRefresh.html, 'env')[0];
                                 const mPrefix = resRefresh.html.match(/name="ohke_prefix"\s*value="([^"]+)"/i);
                                 const mQuery = resRefresh.html.match(/name="data_query_id"\s*value="([^"]+)"/i);
@@ -1196,12 +1608,24 @@ export class ClasshubAPI {
                     };
 
                     try {
-                        const res4 = await this.rpcCall('x35FD2_jsonPostTransition', payloadApi4);
+                        let res4 = await this.rpcCall(STUDENT_SHEET_DOMAIN + 'jsonPostTransition', payloadApi4);
+                        if (!transitionReached(res4, payloadApi4.end_state) && classItem?.sourceApi) {
+                            res4 = await this.rpcCall(
+                                classItem.sourceApi.replace('_Model', '_jsonPostTransition'),
+                                payloadApi4
+                            );
+                        }
                         if (res4) {
-                            if (res4.type === 'success') {
+                            if (transitionReached(res4, payloadApi4.end_state)) {
                                 isTrulySuccess = true;
-                                clog(`✔️ [API Check] Điểm danh [${mode.name}] chốt sổ thành công!`);
+                                clog(`✔️ [API Check] Điểm danh [${checkMode.name}] chốt sổ thành công!`);
                                 break;
+                            } else if (res4.type === 'success') {
+                                clog(
+                                    `⚠️ Máy chủ báo success cho [${checkMode.name}] nhưng trạng thái sổ HS trả về là ${
+                                        res4.data && res4.data.status
+                                    }. Kiểm tra tiếp...`
+                                );
                             } else if (res4.type === 'error' && res4.code === 'ERR_STUDENT_ATTENDANCE_INCOMPLETED') {
                                 clog(`❌ Lỗi Ohke (Tier reject): Học sinh chưa điểm danh đủ. Chuyển Tier...`);
                                 continue;
@@ -1219,38 +1643,58 @@ export class ClasshubAPI {
                 }
             }
 
-            // Kiểm tra chéo bằng API (chuẩn 3.8.11 L1255): đọc lại sổ HS
+            // Kiểm tra chéo bằng API chuẩn rpcSheetViewer(x35FD2_): đọc lại sổ HS
             if (!isTrulySuccess && !isCoTeacher) {
                 clog(`⚠️ Các API Tier không xác nhận thành công. Chờ 0.6s kiểm tra chéo...`);
                 await delay(600);
                 try {
-                    const check = await this.rpcCall('x35FD2_Viewer', { id: String(masterKey) });
+                    const check = await this.rpcSheetViewer(STUDENT_SHEET_DOMAIN, masterKey);
                     const checkData =
                         (check &&
                             check.html &&
-                            parseViewerJson(check.html, 'data').find(d => d && String(d.id) === String(masterKey))) ||
+                            (parseViewerJson(check.html, 'data').find(
+                                d => d && String(d.id) === String(masterKey)
+                            ) ||
+                                parseViewerJson(check.html, 'data')[0])) ||
                         (check && check.data);
                     if (checkData && String(checkData.attendance_sheet_status || '').toUpperCase().includes('ACCEPTED')) {
                         isTrulySuccess = true;
                         clog(`✔️ [API Check] Sổ Học sinh đã ở trạng thái ACCEPTED.`);
+                    } else if (checkData && String(checkData.class_is_not_close) === '0') {
+                        isHardClosedBySchool = true;
+                        clog(
+                            `⛔ Tiết [${classHourCode || masterKey}] đã bị nhà trường đóng sổ cứng (class_is_not_close=0).`
+                        );
                     }
                 } catch {
                     // Ignore check error
                 }
             }
 
-            // Chuẩn 3.8.11 L1269: tick cá nhân thất bại -> chưa coi là xong (không ghi nhớ hoàn tất, lượt sau thử lại)
-            if (tickFailed && isTrulySuccess) {
-                clog(`⚠️ Tick có mặt cho bạn chưa thành công -> tiết này sẽ được thử lại.`);
+            // Cổng xác nhận cuối: phải đạt cả tick cá nhân + khoá Sổ GV (nếu không thuộc diện nhường)
+            let failureReason = '';
+            if (tickFailed) {
                 isTrulySuccess = false;
+                failureReason = isHardClosedBySchool
+                    ? 'Tiết đã bị nhà trường đóng sổ cứng'
+                    : 'Tick có mặt cá nhân thất bại';
+            } else if (!teacherLockOk) {
+                isTrulySuccess = false;
+                failureReason = 'Không thể khoá lại Sổ Giáo viên sau khi mở khoá';
+            } else if (!isTrulySuccess) {
+                failureReason = isHardClosedBySchool
+                    ? 'Tiết đã bị nhà trường đóng sổ cứng'
+                    : 'API chốt sổ không phản hồi đúng sau 2 lần bắn';
             }
 
             // ---- 7. KẾT THÚC / BẮN LẠI ----
             if (isTrulySuccess) {
-                markClassCompletedInState(this.state, masterKey);
+                if (!deferLockDecision.defer) {
+                    markClassCompletedInState(this.state, masterKey);
+                }
                 const durationMs = Date.now() - startTime;
                 clog(
-                    `✅ Thành công! Đã chốt sổ tiết [${classHourCode || masterKey}] trong ${(durationMs / 1000).toFixed(
+                    `✅ Thành công! Đã hoàn tất tiết [${classHourCode || masterKey}] trong ${(durationMs / 1000).toFixed(
                         1
                     )}s.`
                 );
@@ -1260,22 +1704,31 @@ export class ClasshubAPI {
                     class: masterKey,
                     label,
                     role: myRole,
+                    isCatchUp,
                     durationMs
                 };
             }
 
-            if (!isRetry) {
-                clog(`🔄 [TỰ ĐỘNG BẮN LẠI] Lần 1 thất bại. Đang thử bắn lại lần 2 sau 1.5 giây...`);
-                await delay(1500);
+            if (!isRetry && !isHardClosedBySchool) {
+                const retryDelayMs = 1200 + Math.floor(Math.random() * 1200);
+                clog(`🔄 [TỰ ĐỘNG BẮN LẠI] Lần 1 thất bại. Đang thử bắn lại lần 2 sau ${(retryDelayMs / 1000).toFixed(1)}s...`);
+                await delay(retryDelayMs);
                 if (classItem?.entity) classItem.entity.update_time = '';
+                // Giải phóng lock trước khi tự đệ quy để lần retry giữ luồng liên tục
+                if (lockAcquired && options.releaseLock) {
+                    await options.releaseLock(masterKey);
+                    lockAcquired = false;
+                }
                 return await this.submitAttendanceFlow(classItem, true, options);
             }
 
-            const fails = recordClassFailureInState(this.state, masterKey);
-            if (fails >= MAX_FAILS_PER_DAY) {
-                clog(`⛔ Tiết [${label}] lỗi ${fails} lần hôm nay -> tạm dừng tới mai, hãy kiểm tra tay.`);
-            } else {
-                clog(`⚠️ Cảnh báo: Tiết [${classHourCode || masterKey}] API chốt sổ không phản hồi đúng sau 2 lần bắn!`);
+            if (!isHardClosedBySchool) {
+                const fails = recordClassFailureInState(this.state, masterKey);
+                if (fails >= MAX_FAILS_PER_DAY) {
+                    clog(`⛔ Tiết [${label}] lỗi ${fails} lần hôm nay -> tạm dừng tới mai, hãy kiểm tra tay.`);
+                } else {
+                    clog(`⚠️ Cảnh báo: Tiết [${classHourCode || masterKey}] ${failureReason}!`);
+                }
             }
 
             return {
@@ -1284,9 +1737,8 @@ export class ClasshubAPI {
                 class: masterKey,
                 label,
                 role: myRole,
-                error: tickFailed
-                    ? 'Tick có mặt cá nhân thất bại'
-                    : 'API chốt sổ không phản hồi đúng sau 2 lần bắn',
+                isCatchUp,
+                error: failureReason,
                 durationMs: Date.now() - startTime
             };
         } catch (err: any) {
@@ -1297,9 +1749,14 @@ export class ClasshubAPI {
                 status: 'failed',
                 class: masterKey,
                 label,
+                role: myRole,
                 error: err.message,
                 durationMs: Date.now() - startTime
             };
+        } finally {
+            if (lockAcquired && options.releaseLock) {
+                await options.releaseLock(masterKey);
+            }
         }
     }
 
@@ -1425,8 +1882,7 @@ export class ClasshubAPI {
             const info = await this.huntTeacherRecords(masterKey, sourceApi);
             let mine = info.records.filter(r => recordBelongsToMe(r, '', identity));
             if (mine.length === 0) {
-                const revertEntityIds = revertEntity.instructor_site_ids || '';
-                const ids = parseIdList(revertEntityIds);
+                const ids = getUniqueInstructorIds(revertEntity);
                 const statusRecs = info.records.filter(r =>
                     /^INSTRUCTOR_ATTENDANCE_STATUS_/i.test(r.status || '')
                 );
@@ -1493,40 +1949,48 @@ export class ClasshubAPI {
             }
         }
 
-        clog(`  ⏳ Đang hủy chốt sổ Học sinh...`);
-        const studentOk = await revertSheet(
-            'Học sinh',
-            'attendance_sheet_status',
-            'CLASS_SCHEDULE_SLOT_STATUS_ACCEPTED',
-            'CLASS_SCHEDULE_SLOT_STATUS_PENDING',
-            STUDENT_SHEET_DOMAIN
-        );
+        const revertRole = getMyRole(revertEntity, this.getMyIdentity().id);
+        const skipStudentForAssistant = revertRole === 'assistant';
 
+        let studentOk = true;
         let studentClearOk = true;
-        if (includeStudentTicks) {
-            if (studentOk) {
-                try {
-                    const viewer = await this.rpcSheetViewer(STUDENT_SHEET_DOMAIN, masterKey);
-                    const action =
-                        findViewerButtonAction(viewer && viewer.html, 'delete_class_attendance') ||
-                        STUDENT_DELETE_ATTENDANCE_FALLBACK;
-                    clog(`  ⏳ Đang xoá điểm danh học sinh (${action})...`);
-                    const res = await this.rpcCall(action, { id: String(masterKey) });
-                    studentClearOk = isTransitionOk(res);
-                    clog(
-                        studentClearOk
-                            ? `  ├─ ✔️ Đã xoá điểm danh học sinh.`
-                            : `  ├─ ⚠️ Không xoá được điểm danh học sinh (Code: ${
-                                  res?.code || res?.message || 'Unknown'
-                              }).`
-                    );
-                } catch (e: any) {
+        if (skipStudentForAssistant) {
+            clog(`  ├─ ℹ️ Bạn là GV phụ (Co-teacher), giữ nguyên Sổ Học sinh.`);
+        } else {
+            clog(`  ⏳ Đang hủy chốt sổ Học sinh...`);
+            studentOk = await revertSheet(
+                'Học sinh',
+                'attendance_sheet_status',
+                'CLASS_SCHEDULE_SLOT_STATUS_ACCEPTED',
+                'CLASS_SCHEDULE_SLOT_STATUS_PENDING',
+                STUDENT_SHEET_DOMAIN
+            );
+
+            if (includeStudentTicks) {
+                if (studentOk) {
+                    try {
+                        const viewer = await this.rpcSheetViewer(STUDENT_SHEET_DOMAIN, masterKey);
+                        const action =
+                            findViewerButtonAction(viewer && viewer.html, 'delete_class_attendance') ||
+                            STUDENT_DELETE_ATTENDANCE_FALLBACK;
+                        clog(`  ⏳ Đang xoá điểm danh học sinh (${action})...`);
+                        const res = await this.rpcCall(action, { id: String(masterKey) });
+                        studentClearOk = isTransitionOk(res);
+                        clog(
+                            studentClearOk
+                                ? `  ├─ ✔️ Đã xoá điểm danh học sinh.`
+                                : `  ├─ ⚠️ Không xoá được điểm danh học sinh (Code: ${
+                                      res?.code || res?.message || 'Unknown'
+                                  }).`
+                        );
+                    } catch (e: any) {
+                        studentClearOk = false;
+                        clog(`  ├─ ❌ Lỗi xoá điểm danh học sinh: ${e.message}`);
+                    }
+                } else {
                     studentClearOk = false;
-                    clog(`  ├─ ❌ Lỗi xoá điểm danh học sinh: ${e.message}`);
+                    clog(`  ├─ ⚠️ Sổ HS chưa mở được nên không thể xoá điểm danh học sinh.`);
                 }
-            } else {
-                studentClearOk = false;
-                clog(`  ├─ ⚠️ Sổ HS chưa mở được nên không thể xoá điểm danh học sinh.`);
             }
         }
 

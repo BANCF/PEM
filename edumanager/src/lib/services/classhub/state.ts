@@ -9,11 +9,15 @@ import {
     getClassKey,
     getClassLabel,
     getMyRole,
+    getPersonalRecordedStatus,
+    getUniqueInstructorIds,
     isDoneStatus,
     isExcludedByTeacherName,
+    isPersonalRecordPending,
     type TeacherIdentity,
     type TeacherRole
 } from './identity';
+import { getUnlockBufferMinutesForClass } from './multiTeacher';
 import { addDaysYmdVN, extractClassDateYmd, getClassUnlockInfo, type UnlockInfo, ymdVN } from './time';
 
 export const GHOST_CACHE_TTL_MS = 14 * 24 * 60 * 60 * 1000; // 14 ngày
@@ -31,6 +35,9 @@ export interface UpcomingClassItem {
     unlockTime: string;
     role: TeacherRole;
     isCatchUp: boolean;
+    isMultiTeacher?: boolean;
+    instructorCount?: number;
+    autoUnlockTime?: string;
 }
 
 export interface ClasshubUserState {
@@ -51,6 +58,9 @@ export interface ClasshubUserState {
         at: number;
         result: string;
         message?: string;
+        done?: number;
+        locked?: number;
+        errors?: number;
     } | null;
     recentLogs?: string[];
 }
@@ -63,8 +73,13 @@ export interface ClassifiedClassItem {
     entity: any;
     sourceApi: string;
     unlockInfo: UnlockInfo;
+    autoUnlockInfo: UnlockInfo;
     role: TeacherRole;
+    isMultiTeacher: boolean;
+    instructorIds: string[];
     isCatchUp: boolean;
+    personalRecordedStatus: string;
+    needsUnlockToTick: boolean;
     queueReasons: string[];
     failCount: number;
 }
@@ -183,11 +198,14 @@ export const classifyClasses = (
         minDateYmd?: string | null;
         ignoreBlock?: boolean;
         ignoreCompletedCache?: boolean;
+        mode?: 'auto' | 'manual';
+        isDailySweep?: boolean;
     } = {}
 ): ClassifyResult => {
     const daysBack = state.catchUpDays || DEFAULT_CATCH_UP_DAYS;
     const minDateYmd = options.minDateYmd === undefined ? catchUpMinYmd(daysBack) : options.minDateYmd;
     const todayYmd = ymdVN();
+    const mode = options.mode || 'auto';
 
     const ready: ClassifiedClassItem[] = [];
     const locked: ClassifiedClassItem[] = [];
@@ -222,20 +240,50 @@ export const classifyClasses = (
             continue;
         }
 
+        const instructorIds = getUniqueInstructorIds(entity);
+        const isMultiTeacher = instructorIds.length > 1;
+        const personalRecordedStatus = getPersonalRecordedStatus(entity);
+        const hasPersonalStatus = Boolean(personalRecordedStatus);
+
         const isTeacherPending = !isDoneStatus(
             entity.instructor_attendance_status || entity.instructor_attendance_sheet_status || entity.status
         );
         const isStudentPending = !String(entity.attendance_sheet_status || '').toUpperCase().includes('ACCEPTED');
+        const isCatchUp = Boolean(classDate && classDate < todayYmd);
 
-        // Nếu sổ trên ClassHub đã ACCEPTED và nằm trong cache hoàn tất -> bỏ qua ngay
-        if (
-            !options.ignoreCompletedCache &&
-            isClassCachedInState(state, masterKey) &&
+        const hasCoTeachers = Array.isArray(entity.co_teachers) && entity.co_teachers.length > 0;
+        const me = findMeInCoTeachers(entity.co_teachers, identity);
+
+        // Mình đã tick cá nhân chưa? Ưu tiên trường `your_attendance_recorded` do API danh sách trả sẵn.
+        let isMyTickPending: boolean;
+        if (hasPersonalStatus) isMyTickPending = isPersonalRecordPending(personalRecordedStatus);
+        else if (me) isMyTickPending = !isDoneStatus(me.status);
+        else if (hasCoTeachers) isMyTickPending = isTeacherPending;
+        else isMyTickPending = isTeacherPending || (role !== 'assistant' && isStudentPending);
+
+        // Trợ giảng ở tiết nhiều GV hôm nay (trước 16:15) đã tự tick cá nhân nhưng nhường GV chính khoá sổ -> giữ trong `locked` tới 16:15
+        const assistantWaitingForMain =
+            role === 'assistant' &&
+            isMultiTeacher &&
+            hasPersonalStatus &&
+            !isMyTickPending &&
+            isTeacherPending &&
+            !isCatchUp &&
+            !options.isDailySweep;
+
+        const isFullyDoneOnServer =
+            !isMyTickPending &&
             !isTeacherPending &&
-            (role !== 'main' || !isStudentPending)
-        ) {
-            doneCount++;
-            continue;
+            (role !== 'main' || !isStudentPending);
+
+        // Nếu sổ trên ClassHub đã hoàn tất trọn vẹn cả phần cá nhân và nằm trong cache -> bỏ qua ngay trên RAM
+        if (!options.ignoreCompletedCache && isClassCachedInState(state, masterKey)) {
+            if (isFullyDoneOnServer) {
+                doneCount++;
+                continue;
+            }
+            // Cache cũ không còn đúng với server (bị mở khoá lại hoặc GV kia khoá trước khi mình tick) -> tự gỡ cache
+            unmarkClassCompletedInState(state, masterKey);
         }
 
         if (!options.ignoreBlock && isClassBlockedTodayInState(state, masterKey)) {
@@ -243,30 +291,44 @@ export const classifyClasses = (
             continue;
         }
 
-        const hasCoTeachers = Array.isArray(entity.co_teachers) && entity.co_teachers.length > 0;
-        const me = findMeInCoTeachers(entity.co_teachers, identity);
-
-        // Mình đã tick cá nhân chưa?
-        let isMyTickPending: boolean;
-        if (me) isMyTickPending = !isDoneStatus(me.status);
-        else if (hasCoTeachers) isMyTickPending = isTeacherPending;
-        else isMyTickPending = isTeacherPending || (role !== 'assistant' && isStudentPending);
-
-        const classCode = String(entity.class_hour_code || masterKey);
-
-        // Đã xong phần việc của mình: (sổ GV đã khoá + sổ HS đã khoá với GV chính) hoặc (mình là GV phụ và đã tick)
-        if (!isMyTickPending && (!isTeacherPending || me) && (role !== 'main' || !isStudentPending)) {
+        if (isFullyDoneOnServer) {
             doneCount++;
             continue;
         }
 
+        const classCode = String(entity.class_hour_code || masterKey);
+        const needsUnlockToTick = !isTeacherPending && isMyTickPending;
+
         const queueReasons: string[] = [];
-        if (isTeacherPending) queueReasons.push('Sổ GV chưa ACCEPT');
-        if (role !== 'assistant' && isStudentPending) queueReasons.push('Sổ HS chưa ACCEPT');
-        if (isMyTickPending) queueReasons.push('Chưa tick cá nhân');
+        if (assistantWaitingForMain) {
+            queueReasons.push('Đã tick cá nhân · Nhường GV chính chốt Sổ GV (tự chốt lúc 16:15)');
+        } else if (needsUnlockToTick) {
+            queueReasons.push('Sổ GV đã khoá nhưng bạn chưa tick (cần mở khoá -> tick -> khoá lại)');
+        } else {
+            if (isTeacherPending) queueReasons.push('Sổ GV chưa ACCEPT');
+            if (role !== 'assistant' && isStudentPending) queueReasons.push('Sổ HS chưa ACCEPT');
+            if (isMyTickPending) queueReasons.push('Chưa tick cá nhân');
+        }
 
         const unlockInfo = getClassUnlockInfo(entity, bufferMinutes);
-        const isCatchUp = Boolean(classDate && classDate < todayYmd);
+        const autoBuffer = getUnlockBufferMinutesForClass(entity, role, 'auto');
+        let autoUnlockInfo =
+            autoBuffer === bufferMinutes ? unlockInfo : getClassUnlockInfo(entity, autoBuffer);
+        let effectiveUnlockInfo = mode === 'manual' ? unlockInfo : autoUnlockInfo;
+
+        if (assistantWaitingForMain) {
+            const sweep1615Ts = new Date(`${todayYmd}T16:15:00+07:00`).getTime();
+            const deferUnlockInfo: UnlockInfo = {
+                isSafe: false,
+                unlockTimestamp: sweep1615Ts,
+                startTimestamp: unlockInfo.startTimestamp,
+                timeString: '16:15',
+                dateYmd: todayYmd
+            };
+            autoUnlockInfo = deferUnlockInfo;
+            effectiveUnlockInfo = deferUnlockInfo;
+        }
+
         const classItem: ClassifiedClassItem = {
             id: masterKey,
             slotId: String(rawItem?.id || entity.class_schedule_slot_id || masterKey),
@@ -275,13 +337,18 @@ export const classifyClasses = (
             entity,
             sourceApi: rawItem?.sourceApi || entity.sourceApi || '',
             unlockInfo,
+            autoUnlockInfo,
             role,
+            isMultiTeacher,
+            instructorIds,
             isCatchUp,
+            personalRecordedStatus,
+            needsUnlockToTick,
             queueReasons,
             failCount: getClassFailCountToday(state, masterKey)
         };
 
-        if (unlockInfo.isSafe) {
+        if (effectiveUnlockInfo.isSafe) {
             ready.push(classItem);
             if (isCatchUp) catchUpCount++;
         } else {
@@ -289,8 +356,9 @@ export const classifyClasses = (
         }
     }
 
-    const byUnlock = (a: ClassifiedClassItem, b: ClassifiedClassItem) =>
-        a.unlockInfo.unlockTimestamp - b.unlockInfo.unlockTimestamp;
+    const getSortTs = (item: ClassifiedClassItem) =>
+        (mode === 'manual' ? item.unlockInfo : item.autoUnlockInfo).unlockTimestamp;
+    const byUnlock = (a: ClassifiedClassItem, b: ClassifiedClassItem) => getSortTs(a) - getSortTs(b);
     ready.sort(byUnlock);
     locked.sort(byUnlock);
 
