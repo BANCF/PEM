@@ -258,6 +258,7 @@ export function evaluateDaemonSchedule(
     return {
       shouldRun: false,
       serverBusy: false,
+      sessionBlocked: false,
       needsDailyScout: false,
       shouldRunDaily1615: false,
       dueItems: [] as any[],
@@ -267,6 +268,22 @@ export function evaluateDaemonSchedule(
   }
 
   const { ymd, hour, minute, ts } = nowInfo;
+  const sessionBlocked =
+    reason !== "manual_toggle" &&
+    Number(state?.sessionBlockedUntil || 0) > ts;
+  if (sessionBlocked) {
+    return {
+      shouldRun: false,
+      serverBusy: false,
+      sessionBlocked: true,
+      needsDailyScout: false,
+      shouldRunDaily1615: false,
+      dueItems: [] as any[],
+      uncompletedTodayOrPast: [] as any[],
+      hasScoutedToday: false,
+    };
+  }
+
   const serverBusy =
     reason !== "manual_toggle" &&
     Boolean(state?.runLockUntil) &&
@@ -305,6 +322,7 @@ export function evaluateDaemonSchedule(
   return {
     shouldRun,
     serverBusy,
+    sessionBlocked: false,
     needsDailyScout,
     shouldRunDaily1615,
     dueItems,
@@ -372,6 +390,14 @@ export function handleDaemonAttendanceNotification(params: {
     };
   }
 
+  if (runData?.upstreamUnavailable || runData?.code === "UPSTREAM_UNAVAILABLE") {
+    return {
+      cooldownMs: DAEMON_COOLDOWN_ERROR_MS,
+      cooldownReason: "upstream_unavailable",
+      meta,
+    };
+  }
+
   const successCount = Number(runData?.summary?.successCount ?? 0);
   const errorCount = Number(
     runData?.summary?.errorCount ?? (runData?.success === false ? 1 : 0)
@@ -424,7 +450,11 @@ export function handleDaemonAttendanceNotification(params: {
   return { cooldownMs, cooldownReason, meta };
 }
 
-export default function ClassHubAutoDaemon() {
+export default function ClassHubAutoDaemon({
+  globalEnabled = false,
+}: {
+  globalEnabled?: boolean;
+}) {
   const { user, profile, actualProfile } = useAuth();
   const busyRef = useRef(false);
   const profileRef = useRef<any>(profile);
@@ -441,6 +471,7 @@ export default function ClassHubAutoDaemon() {
     if (actualProfile && profile && actualProfile.id !== profile.id) return;
 
     const canUse =
+      globalEnabled === true ||
       profile.canUseAutoAttendance === true ||
       profile.role === "SUPER_ADMIN" ||
       actualProfile?.role === "SUPER_ADMIN";
@@ -607,6 +638,7 @@ export default function ClassHubAutoDaemon() {
     };
   }, [
     user,
+    globalEnabled,
     profile?.id,
     actualProfile?.id,
     profile?.canUseAutoAttendance,

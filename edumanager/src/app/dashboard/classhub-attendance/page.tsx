@@ -1,7 +1,9 @@
 "use client";
 
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, useRef } from "react";
+import Link from "next/link";
 import { useAuth } from "@/contexts/AuthContext";
+import SuperAdminClasshubMonitor from "@/components/classhub/SuperAdminClasshubMonitor";
 import {
   ClipboardCheck,
   Loader2,
@@ -19,6 +21,7 @@ import {
   ChevronDown,
   ChevronUp,
   Sparkles,
+  Users,
 } from "lucide-react";
 import toast from "react-hot-toast";
 
@@ -46,11 +49,22 @@ function formatDateLabelVN(ymd: string, todayYmd: string) {
   const [y, m, d] = ymd.split("-");
   const short = d && m ? `${d}/${m}/${y}` : ymd;
   if (ymd === todayYmd) return `Hôm nay (${short})`;
+  if (ymd > todayYmd) return `Sắp tới (${short})`;
   return `Ngày ${short} (Tiết bù)`;
 }
 
 export default function ClasshubAttendancePage() {
-  const { profile, user } = useAuth();
+  const { profile, actualProfile, user } = useAuth();
+  const isSuperAdmin = actualProfile?.role === "SUPER_ADMIN";
+  const [activeTab, setActiveTab] = useState<"personal" | "super_admin">("personal");
+  const [managedTeacher, setManagedTeacher] = useState<{
+    uid: string;
+    fullName: string;
+    department?: string;
+  } | null>(null);
+  const managedTeacherUidRef = useRef<string | null>(null);
+  managedTeacherUidRef.current = managedTeacher?.uid || null;
+
   const [classes, setClasses] = useState<any[]>([]);
   const [lockedClasses, setLockedClasses] = useState<any[]>([]);
   const [teacher, setTeacher] = useState<{ id: string; name: string } | null>(null);
@@ -62,6 +76,13 @@ export default function ClasshubAttendancePage() {
   const [logs, setLogs] = useState<string[]>([]);
   const [showLogs, setShowLogs] = useState(true);
   const [forceSync, setForceSync] = useState(false);
+  const [nowTs, setNowTs] = useState<number>(() => Date.now());
+  const [showFutureSchedule, setShowFutureSchedule] = useState<boolean>(false);
+
+  useEffect(() => {
+    const timer = setInterval(() => setNowTs(Date.now()), 30_000);
+    return () => clearInterval(timer);
+  }, []);
 
   // State đồng bộ từ Extension 3.8.11 (classhubAttendanceState)
   const [autoState, setAutoState] = useState<any>({
@@ -90,7 +111,10 @@ export default function ClasshubAttendancePage() {
     if (!user) return;
     try {
       const idToken = await user.getIdToken();
-      const res = await fetch("/api/classhub/auto-config", {
+      const targetParam = managedTeacher?.uid
+        ? `?targetUid=${encodeURIComponent(managedTeacher.uid)}`
+        : "";
+      const res = await fetch(`/api/classhub/auto-config${targetParam}`, {
         headers: { Authorization: `Bearer ${idToken}` },
       });
       const json = await res.json();
@@ -104,17 +128,29 @@ export default function ClasshubAttendancePage() {
           });
         }
         if (Array.isArray(json.data.recentLogs) && json.data.recentLogs.length > 0) {
-          setLogs((prev) => (prev.length === 0 ? json.data.recentLogs : prev));
+          setLogs((prev) =>
+            managedTeacher?.uid || prev.length === 0 ? json.data.recentLogs : prev
+          );
         }
       }
     } catch (e) {
       console.error("Load auto config error:", e);
     }
-  }, [user]);
+  }, [user, managedTeacher?.uid]);
+
+  useEffect(() => {
+    setClasses([]);
+    setLockedClasses([]);
+    setTeacher(null);
+    setSummary(null);
+    setRunDetails({});
+    setLogs([]);
+  }, [managedTeacher?.uid]);
 
   useEffect(() => {
     loadAutoConfig();
     const onStateSynced = (e: any) => {
+      if (managedTeacherUidRef.current) return;
       const detail = e?.detail;
       if (detail?.state) {
         setAutoState(detail.state);
@@ -154,13 +190,17 @@ export default function ClasshubAttendancePage() {
           Authorization: `Bearer ${idToken}`,
           "Content-Type": "application/json",
         },
-        body: JSON.stringify(patch),
+        body: JSON.stringify(
+          managedTeacher?.uid ? { ...patch, targetUid: managedTeacher.uid } : patch
+        ),
       });
       const json = await res.json();
       if (json.success && json.data) {
         setAutoState(json.data);
         if (toastMsg) toast.success(toastMsg);
-        window.dispatchEvent(new CustomEvent("classhub-config-updated", { detail: json.data }));
+        if (!managedTeacher?.uid) {
+          window.dispatchEvent(new CustomEvent("classhub-config-updated", { detail: json.data }));
+        }
       } else {
         toast.error(json.error || "Không thể lưu cấu hình tự động");
       }
@@ -176,8 +216,11 @@ export default function ClasshubAttendancePage() {
     try {
       const idToken = await user?.getIdToken();
       const daysParam = customCatchUpDays || autoState.catchUpDays || 30;
+      const targetParam = managedTeacher?.uid
+        ? `&targetUid=${encodeURIComponent(managedTeacher.uid)}`
+        : "";
       const response = await fetch(
-        `/api/classhub/sync/classes?forceSync=${forceSync}&catchUpDays=${daysParam}`,
+        `/api/classhub/sync/classes?forceSync=${forceSync}&catchUpDays=${daysParam}${targetParam}`,
         {
           headers: {
             Authorization: `Bearer ${idToken}`,
@@ -241,6 +284,7 @@ export default function ClasshubAttendancePage() {
           catchUpDays: autoState.catchUpDays || 30,
           targetClasses: triggerAllReady ? [] : classes.map((c) => c.raw_classItem),
           triggerSource: "manual",
+          ...(managedTeacher?.uid ? { targetUid: managedTeacher.uid } : {}),
         }),
       });
       const result = await response.json();
@@ -308,6 +352,7 @@ export default function ClasshubAttendancePage() {
           previewOnly: true,
           includeMyTick: revertMyTick,
           includeStudentTicks: revertStudentTicks,
+          ...(managedTeacher?.uid ? { targetUid: managedTeacher.uid } : {}),
         }),
       });
       const previewData = await previewRes.json();
@@ -367,6 +412,7 @@ export default function ClasshubAttendancePage() {
           previewOnly: false,
           includeMyTick: revertMyTick,
           includeStudentTicks: revertStudentTicks,
+          ...(managedTeacher?.uid ? { targetUid: managedTeacher.uid } : {}),
         }),
       });
       const execData = await execRes.json();
@@ -394,37 +440,65 @@ export default function ClasshubAttendancePage() {
   const todayYmd = getTodayYmdVN();
   const isDailyDoneToday = autoState.lastRunDate === todayYmd;
 
-  // Chuẩn bị dữ liệu cho bảng "📅 Lịch điểm danh sắp tới" giống hệt Extension 3.8.11
+  // Chuẩn bị dữ liệu cho bảng "📅 Lịch điểm danh sắp tới" (tách Hôm nay/Tiết bù khỏi Các ngày tới)
   const upcomingItems: any[] = Array.isArray(autoState.upcomingClasses?.items)
     ? autoState.upcomingClasses.items
     : [];
-  const nowTs = Date.now();
-  const visibleUpcoming = upcomingItems.filter((item) => {
+  const todayAndPastUpcoming = upcomingItems.filter((item) => {
     const isDone = Boolean(autoState.completed?.[item.key]);
     const itemDate = item.date || todayYmd;
+    if (itemDate > todayYmd) return false;
     // Tiết của ngày cũ đã xong thì ẩn cho gọn; tiết hôm nay hoặc tiết cũ chưa xong vẫn hiển thị
     if (itemDate < todayYmd && isDone) return false;
     return true;
   });
+  const futureUpcoming = upcomingItems.filter((item) => {
+    const isDone = Boolean(autoState.completed?.[item.key]);
+    const itemDate = item.date || todayYmd;
+    return itemDate > todayYmd && !isDone;
+  });
 
-  const groupedByDate: Record<string, any[]> = {};
-  for (const item of visibleUpcoming) {
-    const d = item.date || todayYmd;
-    if (!groupedByDate[d]) groupedByDate[d] = [];
-    groupedByDate[d].push(item);
-  }
-  const sortedDates = Object.keys(groupedByDate).sort().reverse();
+  const groupItemsByDate = (items: any[]) => {
+    const grouped: Record<string, any[]> = {};
+    for (const item of items) {
+      const d = item.date || todayYmd;
+      if (!grouped[d]) grouped[d] = [];
+      grouped[d].push(item);
+    }
+    for (const d of Object.keys(grouped)) {
+      grouped[d].sort((a, b) => Number(a.triggerTs || 0) - Number(b.triggerTs || 0));
+    }
+    return grouped;
+  };
 
-  // Tính mốc báo thức kế tiếp
-  const pendingTriggers = visibleUpcoming
+  const groupedByDate = groupItemsByDate(todayAndPastUpcoming);
+  const sortedDates = Object.keys(groupedByDate).sort((a, b) => {
+    if (a === todayYmd) return -1;
+    if (b === todayYmd) return 1;
+    return b.localeCompare(a);
+  });
+
+  const groupedFutureByDate = groupItemsByDate(futureUpcoming);
+  const sortedFutureDates = Object.keys(groupedFutureByDate).sort();
+
+  // Chỉ tính mốc báo thức kế tiếp và số tiết đến lượt cho hôm nay / tiết bù
+  const todayPendingTriggers = todayAndPastUpcoming
     .filter((it) => {
       const isDone = Boolean(autoState.completed?.[it.key]);
       const failCount = autoState.failures?.[it.key]?.count || 0;
-      return !isDone && failCount < 3 && Number(it.triggerTs || 0) > nowTs;
+      const itemDate = it.date || todayYmd;
+      return itemDate === todayYmd && !isDone && failCount < 3 && Number(it.triggerTs || 0) > nowTs;
     })
     .sort((a, b) => Number(a.triggerTs) - Number(b.triggerTs));
 
-  const nextTriggerItem = pendingTriggers[0];
+  const todayDueItems = todayAndPastUpcoming.filter((it) => {
+    const isDone = Boolean(autoState.completed?.[it.key]);
+    const failCount = autoState.failures?.[it.key]?.count || 0;
+    return !isDone && failCount < 3 && Number(it.triggerTs || 0) <= nowTs;
+  });
+
+  const nextTriggerItem = todayPendingTriggers[0];
+  const isSessionBlocked = Number(autoState.sessionBlockedUntil || 0) > nowTs;
 
   const renderRoleBadge = (role?: string) => {
     if (role === "main") {
@@ -448,9 +522,189 @@ export default function ClasshubAttendancePage() {
     );
   };
 
+  const renderScheduleDayGroup = (dateKey: string, dayItems: any[]) => {
+    const isToday = dateKey === todayYmd;
+    const isFuture = dateKey > todayYmd;
+    return (
+      <div key={dateKey} className="space-y-2">
+        <div
+          className={`text-xs font-bold px-2.5 py-1 rounded-lg inline-block ${
+            isToday
+              ? "bg-blue-50 text-blue-800 border border-blue-200"
+              : isFuture
+              ? "bg-slate-100 text-slate-700 border border-slate-200"
+              : "bg-amber-50 text-amber-800 border border-amber-200"
+          }`}
+        >
+          {formatDateLabelVN(dateKey, todayYmd)} · {dayItems.length} tiết
+        </div>
+        <div className="divide-y divide-slate-100 border border-slate-100 rounded-xl overflow-hidden">
+          {dayItems.map((item: any, idx: number) => {
+            const isDone = Boolean(autoState.completed?.[item.key]);
+            const failInfo = autoState.failures?.[item.key];
+            const failCount = failInfo?.count || 0;
+            const isBlocked = failCount >= 3;
+            const itemDate = item.date || todayYmd;
+            const isCatchUp = itemDate < todayYmd;
+            const isDue = nowTs >= Number(item.triggerTs || 0);
+            const isAssistant1615Wait =
+              item.role === "assistant" &&
+              item.unlockTime === "16:15" &&
+              itemDate === todayYmd &&
+              !isDone &&
+              !isDue;
+
+            let badge = null;
+            if (isDone) {
+              badge = (
+                <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
+                  ✅ Xong
+                </span>
+              );
+            } else if (isBlocked) {
+              badge = (
+                <span
+                  className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-rose-50 text-rose-700 border border-rose-200"
+                  title={failInfo?.lastReason || "Lỗi liên tiếp 3 lần"}
+                >
+                  ⛔ Cần xử lý tay ({failCount}/3)
+                </span>
+              );
+            } else if (failCount > 0) {
+              badge = (
+                <span
+                  className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-amber-50 text-amber-700 border border-amber-200"
+                  title={failInfo?.lastReason || ""}
+                >
+                  ⚠️ Lỗi {failCount}/3
+                </span>
+              );
+            } else if (isCatchUp) {
+              badge = (
+                <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-amber-50 text-amber-800 border border-amber-200">
+                  ⏰ Bù
+                </span>
+              );
+            } else if (isAssistant1615Wait) {
+              badge = (
+                <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-indigo-50 text-indigo-700 border border-indigo-200">
+                  ⏳ Đã tick · Chờ chốt 16:15
+                </span>
+              );
+            } else if (isDue) {
+              badge = (
+                <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-amber-50 text-amber-700 border border-amber-200">
+                  🔄 Đến lượt
+                </span>
+              );
+            } else {
+              badge = (
+                <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-blue-50 text-blue-700 border border-blue-200">
+                  ⏳ Chờ tới giờ
+                </span>
+              );
+            }
+
+            return (
+              <div
+                key={item.key || idx}
+                className="px-4 py-2.5 bg-white hover:bg-slate-50 flex items-center justify-between gap-3 text-xs"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <span className="font-mono font-bold text-slate-700 bg-slate-100 px-2 py-0.5 rounded">
+                    {formatHmVN(item.triggerTs)}
+                  </span>
+                  <span className="font-medium text-slate-800 truncate">{item.label}</span>
+                  {item.role === "assistant" && (
+                    <span className="text-[11px] font-semibold text-indigo-600 bg-indigo-50 px-2 py-0.5 rounded border border-indigo-100 shrink-0">
+                      {item.isMultiTeacher ? "Nhiều GV (+9p)" : "GV phụ"}
+                    </span>
+                  )}
+                </div>
+                <div className="shrink-0">{badge}</div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    );
+  };
+
   return (
     <div className="space-y-6">
-      {/* HEADER CHÍNH */}
+      {isSuperAdmin && (
+        <div className="bg-white p-2 rounded-2xl border border-slate-200 shadow-sm flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setActiveTab("personal")}
+            className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs sm:text-sm font-bold transition-colors ${
+              activeTab === "personal"
+                ? "bg-emerald-600 text-white shadow-sm"
+                : "text-slate-600 hover:bg-slate-100"
+            }`}
+          >
+            <ClipboardCheck size={16} />
+            {managedTeacher
+              ? `👤 Đang xem: ${managedTeacher.fullName}`
+              : "📋 Điểm danh cá nhân"}
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab("super_admin")}
+            className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs sm:text-sm font-bold transition-colors ${
+              activeTab === "super_admin"
+                ? "bg-indigo-600 text-white shadow-sm"
+                : "text-slate-600 hover:bg-slate-100"
+            }`}
+          >
+            <Users size={16} />
+            🛡️ Giám sát & Điểm danh bù toàn trường
+          </button>
+        </div>
+      )}
+
+      {isSuperAdmin && activeTab === "super_admin" ? (
+        <SuperAdminClasshubMonitor
+          user={user}
+          onInspectTeacher={(t) => {
+            setManagedTeacher(t);
+            setActiveTab("personal");
+          }}
+        />
+      ) : (
+        <>
+          {isSuperAdmin && managedTeacher && (
+            <div className="bg-indigo-50 border border-indigo-200 rounded-2xl p-4 flex flex-col md:flex-row md:items-center justify-between gap-3">
+              <div className="text-xs sm:text-sm text-indigo-950">
+                <div className="font-bold">
+                  🛡️ Chế độ Super Admin: Đang xem và điểm danh bù thay mặt{" "}
+                  <span className="underline">{managedTeacher.fullName}</span> (
+                  {managedTeacher.department || "Giáo viên"})
+                </div>
+                <div className="text-indigo-700 text-xs mt-0.5">
+                  Mật khẩu và phiên đăng nhập của giáo viên được bảo mật tuyệt đối trên server.
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("super_admin")}
+                  className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold transition-colors"
+                >
+                  ← Về bảng Giám sát toàn trường
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setManagedTeacher(null)}
+                  className="px-3.5 py-2 rounded-xl bg-white hover:bg-indigo-100 text-indigo-800 border border-indigo-200 text-xs font-bold transition-colors"
+                >
+                  Quay lại tài khoản của tôi
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* HEADER CHÍNH */}
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 bg-white p-6 rounded-2xl shadow-sm border border-slate-100">
         <div>
           <div className="flex items-center gap-3 flex-wrap">
@@ -519,6 +773,36 @@ export default function ClasshubAttendancePage() {
           </div>
         </div>
       </div>
+
+      {/* CẢNH BÁO TẠM DỪNG PHIÊN CLASSHUB */}
+      {isSessionBlocked && (
+        <div className="bg-rose-50 border border-rose-200 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <AlertTriangle className="text-rose-600 shrink-0 mt-0.5" size={20} />
+            <div className="text-xs sm:text-sm text-rose-900">
+              <div className="font-bold">
+                Phiên đăng nhập ClassHub đang tạm dừng do hết phiên hoặc sai mật khẩu
+              </div>
+              <p className="text-rose-700 mt-0.5">
+                {autoState.sessionErrorMessage ||
+                  "Hệ thống đang tạm hoãn tự động điểm danh tài khoản này để tránh nghẽn lượt quét chung."}
+              </p>
+            </div>
+          </div>
+          {!managedTeacher ? (
+            <Link
+              href="/dashboard/profile"
+              className="inline-flex items-center justify-center px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold shrink-0 transition-colors"
+            >
+              Cập nhật kết nối ClassHub
+            </Link>
+          ) : (
+            <span className="text-xs font-semibold text-rose-800 shrink-0">
+              Cần giáo viên cập nhật lại mật khẩu ClassHub trong Hồ sơ cá nhân
+            </span>
+          )}
+        </div>
+      )}
 
       {/* BẢNG ĐIỀU KHIỂN AUTO-ATTENDANCE (CHUẨN EXTENSION 3.8.11 - GẠT 1 LẦN TỰ CHẠY) */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
@@ -678,10 +962,15 @@ export default function ClasshubAttendancePage() {
             <div className="text-xs text-slate-500 mt-1 flex flex-wrap items-center gap-x-2 gap-y-1">
               <span>
                 {nextTriggerItem
-                  ? `⏰ Báo thức kế tiếp: ${formatHmVN(nextTriggerItem.triggerTs)} (${pendingTriggers.length} mốc chờ)`
+                  ? `⏰ Báo thức kế tiếp: ${formatHmVN(nextTriggerItem.triggerTs)} (${todayPendingTriggers.length} mốc chờ hôm nay${
+                      todayDueItems.length > 0 ? `, ${todayDueItems.length} tiết đang đến lượt` : ""
+                    })`
+                  : todayDueItems.length > 0
+                  ? `🔄 Có ${todayDueItems.length} tiết đã đến lượt chờ lượt quét kế tiếp`
                   : autoState.inClassAutoEnabled
-                  ? "✅ Đã hết mốc chờ mới trong ngày"
+                  ? "✅ Đã hết mốc chờ mới hôm nay"
                   : "⏳ Bật 'Điểm danh Trong Tiết' để tự động canh giờ"}
+                {futureUpcoming.length > 0 ? ` · ${futureUpcoming.length} tiết các ngày tới` : ""}
               </span>
               {autoState.lastBatchRun && (
                 <span>
@@ -712,106 +1001,44 @@ export default function ClasshubAttendancePage() {
               Chưa có dữ liệu lịch dạy. Hãy bật <strong>🏫 Điểm danh Trong Tiết</strong> hoặc bấm{" "}
               <strong>🔄 Quét lại lịch</strong> để hệ thống lập lịch tự động.
             </div>
-          ) : visibleUpcoming.length === 0 ? (
+          ) : todayAndPastUpcoming.length === 0 && futureUpcoming.length === 0 ? (
             <div className="text-center py-6 text-emerald-700 font-medium text-sm">
               🎉 Tất cả các tiết cũ đã hoàn tất, hôm nay không còn tiết chờ điểm danh!
             </div>
           ) : (
-            <div className="space-y-4 max-h-80 overflow-y-auto pr-1">
-              {sortedDates.map((dateKey) => {
-                const dayItems = groupedByDate[dateKey] || [];
-                const isToday = dateKey === todayYmd;
-                return (
-                  <div key={dateKey} className="space-y-2">
-                    <div
-                      className={`text-xs font-bold px-2.5 py-1 rounded-lg inline-block ${
-                        isToday
-                          ? "bg-blue-50 text-blue-800 border border-blue-200"
-                          : "bg-amber-50 text-amber-800 border border-amber-200"
-                      }`}
-                    >
-                      {formatDateLabelVN(dateKey, todayYmd)} · {dayItems.length} tiết
-                    </div>
-                    <div className="divide-y divide-slate-100 border border-slate-100 rounded-xl overflow-hidden">
-                      {dayItems.map((item: any, idx: number) => {
-                        const isDone = Boolean(autoState.completed?.[item.key]);
-                        const failInfo = autoState.failures?.[item.key];
-                        const failCount = failInfo?.count || 0;
-                        const isBlocked = failCount >= 3;
-                        const isCatchUp = (item.date || todayYmd) < todayYmd;
-                        const isDue = nowTs >= Number(item.triggerTs || 0);
+            <div className="space-y-4 max-h-96 overflow-y-auto pr-1">
+              {todayAndPastUpcoming.length === 0 ? (
+                <div className="text-center py-3 text-emerald-700 font-medium text-xs bg-emerald-50/70 rounded-xl border border-emerald-100">
+                  🎉 Hôm nay không còn tiết chờ điểm danh!
+                </div>
+              ) : (
+                sortedDates.map((dateKey) =>
+                  renderScheduleDayGroup(dateKey, groupedByDate[dateKey] || [])
+                )
+              )}
 
-                        let badge = null;
-                        if (isDone) {
-                          badge = (
-                            <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">
-                              ✅ Xong
-                            </span>
-                          );
-                        } else if (isBlocked) {
-                          badge = (
-                            <span
-                              className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-rose-50 text-rose-700 border border-rose-200"
-                              title={failInfo?.lastReason || "Lỗi liên tiếp 3 lần"}
-                            >
-                              ⛔ Cần xử lý tay ({failCount}/3)
-                            </span>
-                          );
-                        } else if (failCount > 0) {
-                          badge = (
-                            <span
-                              className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-amber-50 text-amber-700 border border-amber-200"
-                              title={failInfo?.lastReason || ""}
-                            >
-                              ⚠️ Lỗi {failCount}/3
-                            </span>
-                          );
-                        } else if (isCatchUp) {
-                          badge = (
-                            <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-amber-50 text-amber-800 border border-amber-200">
-                              ⏰ Bù
-                            </span>
-                          );
-                        } else if (isDue) {
-                          badge = (
-                            <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-amber-50 text-amber-700 border border-amber-200">
-                              🔄 Đến lượt
-                            </span>
-                          );
-                        } else {
-                          badge = (
-                            <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-blue-50 text-blue-700 border border-blue-200">
-                              ⏳ Chờ tới giờ
-                            </span>
-                          );
-                        }
-
-                        return (
-                          <div
-                            key={item.key || idx}
-                            className="px-4 py-2.5 bg-white hover:bg-slate-50 flex items-center justify-between gap-3 text-xs"
-                          >
-                            <div className="flex items-center gap-3 min-w-0">
-                              <span className="font-mono font-bold text-slate-700 bg-slate-100 px-2 py-0.5 rounded">
-                                {formatHmVN(item.triggerTs)}
-                              </span>
-                              <span className="font-medium text-slate-800 truncate">
-                                {item.label}
-                              </span>
-                              {item.role === "assistant" && (
-                                <span className="text-[11px] font-semibold text-indigo-600 bg-indigo-50 px-2 py-0.5 rounded border border-indigo-100 shrink-0">
-                                  {item.isMultiTeacher ? "Nhiều GV (+9p)" : "GV phụ"}
-                                </span>
-                              )}
-                            </div>
-                            <div className="shrink-0">{badge}</div>
-                          </div>
-                        );
-                      })}
+              {futureUpcoming.length > 0 && (
+                <div className="pt-2 border-t border-slate-100">
+                  <button
+                    type="button"
+                    onClick={() => setShowFutureSchedule((v) => !v)}
+                    className="w-full flex items-center justify-between px-3 py-2 rounded-xl bg-slate-50 hover:bg-slate-100 text-xs font-bold text-slate-700 transition-colors"
+                  >
+                    <span>📅 Lịch các ngày tới ({futureUpcoming.length} tiết)</span>
+                    <span className="inline-flex items-center gap-1 text-blue-600">
+                      {showFutureSchedule ? "Thu gọn" : "Xem chi tiết"}
+                      {showFutureSchedule ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
+                    </span>
+                  </button>
+                  {showFutureSchedule && (
+                    <div className="mt-3 space-y-4">
+                      {sortedFutureDates.map((dateKey) =>
+                        renderScheduleDayGroup(dateKey, groupedFutureByDate[dateKey] || [])
+                      )}
                     </div>
-                  </div>
-                );
-              })}
+                  )}
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -1093,6 +1320,8 @@ export default function ClasshubAttendancePage() {
             ))}
           </div>
         </div>
+      )}
+        </>
       )}
     </div>
   );

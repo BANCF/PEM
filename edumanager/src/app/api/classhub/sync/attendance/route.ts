@@ -1,23 +1,22 @@
 import { NextResponse } from "next/server";
-import { adminAuth } from "@/lib/firebase/admin";
 import { ClassHubService } from "@/lib/services/classhub.service";
+import {
+  ClasshubAuthError,
+  logSuperAdminClasshubAudit,
+  resolveClasshubTargetUid,
+} from "@/lib/services/classhub/auth";
 
 // Vercel Hobby mặc định timeout 10s — nâng lên 60s để đủ xử lý Cold Session retry
 export const maxDuration = 60;
 
 export async function POST(request: Request) {
   try {
-    const authHeader = request.headers.get("authorization");
-    
-    if (!authHeader || !authHeader.startsWith("Bearer ")) {
-      return NextResponse.json({ success: false, message: "Unauthorized" }, { status: 401 });
-    }
-
-    const token = authHeader.split("Bearer ")[1];
-    const decodedToken = await adminAuth.verifyIdToken(token);
-    const uid = decodedToken.uid;
-
     const body = await request.json().catch(() => ({}));
+    const requestedTargetUid =
+      typeof body.targetUid === "string" ? body.targetUid : null;
+    const { callerUid, callerEmail, targetUid, isActingAsOther } =
+      await resolveClasshubTargetUid(request, requestedTargetUid);
+
     const forceSync = body.forceSync === true;
     const dryRun = body.dryRun === true;
     const catchUpDays = body.catchUpDays ? Number(body.catchUpDays) : undefined;
@@ -26,7 +25,7 @@ export async function POST(request: Request) {
     const classId = body.classId ? String(body.classId) : undefined;
     const triggerSource = body.triggerSource || "manual";
 
-    const result = await ClassHubService.pushAttendance(uid, {
+    const result = await ClassHubService.pushAttendance(targetUid, {
       forceSync,
       dryRun,
       catchUpDays,
@@ -36,13 +35,32 @@ export async function POST(request: Request) {
       triggerSource,
     });
 
+    if (isActingAsOther && !dryRun) {
+      await logSuperAdminClasshubAudit({
+        callerUid,
+        callerEmail,
+        targetUid,
+        action: "CLASSHUB_SUPER_ADMIN_ATTEND",
+        details: `Super Admin điểm danh hộ GV [${targetUid}] (source=${triggerSource}, catchUpDays=${catchUpDays ?? "default"}, success=${Boolean((result as any)?.success)})`,
+      });
+    }
+
     return NextResponse.json(result);
   } catch (error: any) {
+    if (error instanceof ClasshubAuthError) {
+      return NextResponse.json(
+        { success: false, error: error.message, message: error.message },
+        { status: error.status }
+      );
+    }
     console.error("[Attendance API Error]:", error);
-    return NextResponse.json({ 
-      success: false,
-      error: error.message || "Lỗi đồng bộ điểm danh",
-      message: error.message || "Lỗi đồng bộ điểm danh"
-    }, { status: 500 });
+    return NextResponse.json(
+      {
+        success: false,
+        error: error.message || "Lỗi đồng bộ điểm danh",
+        message: error.message || "Lỗi đồng bộ điểm danh",
+      },
+      { status: 500 }
+    );
   }
 }

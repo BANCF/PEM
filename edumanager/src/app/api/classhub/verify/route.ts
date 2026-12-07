@@ -1,6 +1,17 @@
 import { NextResponse } from "next/server";
 import { adminAuth, adminDb } from "@/lib/firebase/admin";
-import { headers } from "next/headers";
+import { pruneState } from "@/lib/services/classhub/state";
+import {
+  ClasshubUpstreamError,
+  DEFAULT_REQUEST_TIMEOUT_MS,
+  extractSetCookieHeader,
+  fetchWithTimeout,
+  isTransientHttpStatus,
+  isTransientNetworkError,
+  retryTransient,
+} from "@/lib/services/classhub/http";
+
+export const maxDuration = 60;
 
 const IDCLOUD_LOGIN_URL = "https://idcloud.vn/61892/appstart/digitalismspace/jsonPostSignIn";
 
@@ -39,22 +50,60 @@ export async function POST(request: Request) {
     const crypto = require("crypto");
     const password = crypto.createHash("sha256").update(rawPassword).digest("hex");
 
-    // Giả lập trình duyệt gọi RPC của Ohke Engine
-    const response = await fetch(IDCLOUD_LOGIN_URL, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json;charset=UTF-8",
-        "ohke-ajax": "1",
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-      },
-      body: JSON.stringify({
-        "login-form": {
-          username: username,
-          password: password,
-          remember_me: "1"
+    // Giả lập trình duyệt gọi RPC của Ohke Engine (có timeout + retry cho 502/503/504)
+    let response: Response;
+    try {
+      response = await retryTransient(
+        async (_attempt, timeoutMs) =>
+          fetchWithTimeout(
+            IDCLOUD_LOGIN_URL,
+            {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json;charset=UTF-8",
+                "ohke-ajax": "1",
+                "User-Agent":
+                  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+              },
+              body: JSON.stringify({
+                "login-form": {
+                  username: username,
+                  password: password,
+                  remember_me: "1",
+                },
+              }),
+            },
+            Math.min(timeoutMs, DEFAULT_REQUEST_TIMEOUT_MS)
+          ),
+        {
+          maxRetries: 2,
+          shouldRetryResult: (res) => isTransientHttpStatus(res.status),
         }
-      })
-    });
+      );
+    } catch (err: any) {
+      if (err instanceof ClasshubUpstreamError || isTransientNetworkError(err)) {
+        return NextResponse.json(
+          {
+            success: false,
+            code: "UPSTREAM_UNAVAILABLE",
+            message: "Máy chủ ClassHub đang quá tải (502/timeout), vui lòng thử lại sau ít phút.",
+          },
+          { status: 503 }
+        );
+      }
+      throw err;
+    }
+
+    if (isTransientHttpStatus(response.status)) {
+      return NextResponse.json(
+        {
+          success: false,
+          code: "UPSTREAM_UNAVAILABLE",
+          message: "Máy chủ ClassHub đang quá tải (502/timeout), vui lòng thử lại sau ít phút.",
+        },
+        { status: response.status === 502 ? 502 : 503 }
+      );
+    }
 
     if (!response.ok) {
       return NextResponse.json({ success: false, message: "ClassHub Server Error" }, { status: response.status });
@@ -69,27 +118,26 @@ export async function POST(request: Request) {
     }
 
     if (jsonResponse.type === "success") {
-      // Đăng nhập thành công, trích xuất Cookie để lưu trữ
-      const setCookieHeader = response.headers.get("set-cookie");
-      let classhubCookie = "";
-      
-      if (setCookieHeader) {
-        // Có thể có nhiều Set-Cookie (phân cách bằng dấu phẩy), nhưng fetch API thường gộp lại
-        // ClassHub thường sử dụng PHPSESSID hoặc ohke_session
-        classhubCookie = setCookieHeader; 
-      }
-      
+      // Đăng nhập thành công, trích xuất Cookie để lưu trữ và gỡ khoá phiên hết hạn
+      const classhubCookie = extractSetCookieHeader(response.headers);
+      const cleanedState = pruneState({
+        ...(userData.classhubAttendanceState || {}),
+        sessionBlockedUntil: 0,
+        sessionErrorMessage: "",
+      });
+
       // Cập nhật trạng thái liên kết thành công
       await adminDb.collection("users").doc(uid).update({
         classhubStatus: "CONNECTED",
         classhubLastVerified: new Date().toISOString(),
-        classhubCookie: classhubCookie
+        classhubCookie: classhubCookie,
+        classhubAttendanceState: cleanedState,
       });
 
-      return NextResponse.json({ 
-        success: true, 
+      return NextResponse.json({
+        success: true,
         message: "Kết nối ClassHub thành công!",
-        cookieExtracted: !!classhubCookie
+        cookieExtracted: !!classhubCookie,
       });
     } else {
       let errorMsg = "Tài khoản hoặc mật khẩu ClassHub không đúng";

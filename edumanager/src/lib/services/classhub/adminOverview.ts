@@ -1,0 +1,319 @@
+import type { TeacherRole } from "./identity";
+import {
+  type ClasshubUserState,
+  DEFAULT_CATCH_UP_DAYS,
+  isSessionBlockedInState,
+  pruneState,
+} from "./state";
+
+export interface VietnamNowParts {
+  ymd: string;
+  hour: number;
+  minute: number;
+  ts: number;
+  timeStr: string;
+}
+
+export type TeacherHealthStatus =
+  | "session_error"
+  | "needs_attention"
+  | "not_scouted"
+  | "waiting"
+  | "done";
+
+export interface AdminTeacherPendingItem {
+  key: string;
+  label: string;
+  className: string;
+  date: string;
+  triggerTs: number;
+  unlockTime: string;
+  role: TeacherRole;
+  isCatchUp: boolean;
+  failCount: number;
+  status: "blocked" | "catch_up" | "due" | "waiting";
+}
+
+export interface AdminTeacherOverviewRecord {
+  uid: string;
+  fullName: string;
+  email: string;
+  department: string;
+  role: string;
+  canUseAutoAttendance: boolean;
+  classhubStatus: "CONNECTED" | "ERROR" | "NONE";
+  classhubLastVerified: string;
+  dailyCronEnabled: boolean;
+  inClassAutoEnabled: boolean;
+  catchUpDays: number;
+  lastRunDate: string;
+  lastScoutDate: string;
+  hasScoutedToday: boolean;
+  isDailyDoneToday: boolean;
+  isSessionBlocked: boolean;
+  sessionBlockedUntil: number;
+  sessionErrorMessage: string;
+  isRunning: boolean;
+  lastBatchRun: ClasshubUserState["lastBatchRun"];
+  todayTotal: number;
+  todayDone: number;
+  todayDue: number;
+  todayWaiting: number;
+  catchUpPending: number;
+  blockedFailsCount: number;
+  futureCount: number;
+  nextTriggerTs: number | null;
+  pendingItems: AdminTeacherPendingItem[];
+  recentLogs: string[];
+  healthStatus: TeacherHealthStatus;
+}
+
+export interface AdminOverviewSummary {
+  totalLinked: number;
+  connectedCount: number;
+  sessionErrorCount: number;
+  withDueCount: number;
+  withCatchUpCount: number;
+  withBlockedFailsCount: number;
+  completedTodayCount: number;
+  notScoutedTodayCount: number;
+  waitingTodayCount: number;
+}
+
+export function getVietnamNowParts(nowDate: Date = new Date()): VietnamNowParts {
+  const vnParts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Ho_Chi_Minh",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(nowDate);
+  const map: Record<string, string> = {};
+  for (const p of vnParts) {
+    if (p.type !== "literal") map[p.type] = p.value;
+  }
+  const ymd = `${map.year}-${map.month}-${map.day}`;
+  const rawHour = Number(map.hour || 0);
+  const hour = rawHour === 24 ? 0 : rawHour;
+  const minute = Number(map.minute || 0);
+  const timeStr = `${ymd} ${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
+  return { ymd, hour, minute, ts: nowDate.getTime(), timeStr };
+}
+
+/**
+ * Tạo bản ghi giám sát tổng quan cho 1 giáo viên đã liên kết ClassHub.
+ * TUYỆT ĐỐI KHÔNG bao gồm classhubUsername, classhubPassword hay classhubCookie.
+ */
+export function buildTeacherOverviewRecord(
+  uid: string,
+  userData: Record<string, any>,
+  nowInfo: { ymd: string; hour: number; minute: number; ts: number }
+): AdminTeacherOverviewRecord | null {
+  if (!userData?.classhubUsername || !userData?.classhubPassword) {
+    return null;
+  }
+
+  const { ymd, ts } = nowInfo;
+  const state = pruneState(userData.classhubAttendanceState);
+  const isSessionBlocked = isSessionBlockedInState(state, ts);
+
+  const rawStatus = String(userData.classhubStatus || "NONE").toUpperCase();
+  const classhubStatus: "CONNECTED" | "ERROR" | "NONE" =
+    rawStatus === "CONNECTED" || rawStatus === "ERROR" ? rawStatus : "NONE";
+
+  const upcomingItems = Array.isArray(state.upcomingClasses?.items)
+    ? state.upcomingClasses!.items
+    : [];
+
+  let todayTotal = 0;
+  let todayDone = 0;
+  let todayDue = 0;
+  let todayWaiting = 0;
+  let catchUpPending = 0;
+  let blockedFailsCount = 0;
+  let futureCount = 0;
+  let nextTriggerTs: number | null = null;
+
+  const pendingItems: AdminTeacherPendingItem[] = [];
+
+  for (const it of upcomingItems) {
+    const key = String(it?.key || "");
+    if (!key) continue;
+
+    const itemDate = it?.date ? String(it.date).slice(0, 10) : ymd;
+    const isDone = Boolean(state.completed?.[key]);
+    const failCount = Number(state.failures?.[key]?.count || 0);
+    const isBlocked = failCount >= 3;
+    const triggerTs = Number(it?.triggerTs || 0);
+
+    if (itemDate === ymd) {
+      todayTotal++;
+      if (isDone) {
+        todayDone++;
+      } else if (isBlocked) {
+        blockedFailsCount++;
+      } else if (triggerTs <= ts) {
+        todayDue++;
+      } else {
+        todayWaiting++;
+        if (nextTriggerTs === null || triggerTs < nextTriggerTs) {
+          nextTriggerTs = triggerTs;
+        }
+      }
+    } else if (itemDate < ymd) {
+      if (!isDone) {
+        if (isBlocked) {
+          blockedFailsCount++;
+        } else {
+          catchUpPending++;
+        }
+      }
+    } else {
+      if (!isDone) {
+        futureCount++;
+      }
+    }
+
+    if (!isDone && itemDate <= ymd) {
+      const status: AdminTeacherPendingItem["status"] = isBlocked
+        ? "blocked"
+        : itemDate < ymd
+        ? "catch_up"
+        : triggerTs <= ts
+        ? "due"
+        : "waiting";
+
+      pendingItems.push({
+        key,
+        label: String(it?.label || key),
+        className: String(it?.className || "Lớp học"),
+        date: itemDate,
+        triggerTs,
+        unlockTime: String(it?.autoUnlockTime || it?.unlockTime || ""),
+        role: (it?.role as TeacherRole) || "unknown",
+        isCatchUp: itemDate < ymd || Boolean(it?.isCatchUp),
+        failCount,
+        status,
+      });
+    }
+  }
+
+  pendingItems.sort((a, b) => {
+    if (a.date !== b.date) return b.date.localeCompare(a.date);
+    return a.triggerTs - b.triggerTs;
+  });
+
+  const hasScoutedToday = state.lastScoutDate === ymd;
+  const isDailyDoneToday = state.lastRunDate === ymd;
+  const isRunning = Number(state.runLockUntil || 0) > ts;
+
+  const healthStatus: TeacherHealthStatus =
+    isSessionBlocked || classhubStatus === "ERROR"
+      ? "session_error"
+      : blockedFailsCount > 0 || todayDue > 0 || catchUpPending > 0
+      ? "needs_attention"
+      : !hasScoutedToday
+      ? "not_scouted"
+      : todayWaiting > 0
+      ? "waiting"
+      : "done";
+
+  return {
+    uid,
+    fullName: String(userData.fullName || userData.email || uid),
+    email: String(userData.email || ""),
+    department: String(userData.department || ""),
+    role: String(userData.role || "TEACHER"),
+    canUseAutoAttendance: Boolean(userData.canUseAutoAttendance),
+    classhubStatus,
+    classhubLastVerified: String(userData.classhubLastVerified || ""),
+    dailyCronEnabled: state.dailyCronEnabled !== undefined ? Boolean(state.dailyCronEnabled) : true,
+    inClassAutoEnabled: state.inClassAutoEnabled !== undefined ? Boolean(state.inClassAutoEnabled) : true,
+    catchUpDays: Number(state.catchUpDays || DEFAULT_CATCH_UP_DAYS),
+    lastRunDate: String(state.lastRunDate || ""),
+    lastScoutDate: String(state.lastScoutDate || ""),
+    hasScoutedToday,
+    isDailyDoneToday,
+    isSessionBlocked,
+    sessionBlockedUntil: Number(state.sessionBlockedUntil || 0),
+    sessionErrorMessage: String(state.sessionErrorMessage || ""),
+    isRunning,
+    lastBatchRun: state.lastBatchRun || null,
+    todayTotal,
+    todayDone,
+    todayDue,
+    todayWaiting,
+    catchUpPending,
+    blockedFailsCount,
+    futureCount,
+    nextTriggerTs,
+    pendingItems: pendingItems.slice(0, 30),
+    recentLogs: Array.isArray(state.recentLogs) ? state.recentLogs.slice(-10) : [],
+    healthStatus,
+  };
+}
+
+export function summarizeTeacherOverview(
+  records: AdminTeacherOverviewRecord[]
+): AdminOverviewSummary {
+  let connectedCount = 0;
+  let sessionErrorCount = 0;
+  let withDueCount = 0;
+  let withCatchUpCount = 0;
+  let withBlockedFailsCount = 0;
+  let completedTodayCount = 0;
+  let notScoutedTodayCount = 0;
+  let waitingTodayCount = 0;
+
+  for (const r of records) {
+    if (r.isSessionBlocked || r.classhubStatus === "ERROR") {
+      sessionErrorCount++;
+    } else if (r.classhubStatus === "CONNECTED") {
+      connectedCount++;
+    }
+    if (r.todayDue > 0) withDueCount++;
+    if (r.catchUpPending > 0) withCatchUpCount++;
+    if (r.blockedFailsCount > 0) withBlockedFailsCount++;
+    if (r.healthStatus === "done") completedTodayCount++;
+    else if (r.healthStatus === "not_scouted") notScoutedTodayCount++;
+    else if (r.healthStatus === "waiting") waitingTodayCount++;
+  }
+
+  return {
+    totalLinked: records.length,
+    connectedCount,
+    sessionErrorCount,
+    withDueCount,
+    withCatchUpCount,
+    withBlockedFailsCount,
+    completedTodayCount,
+    notScoutedTodayCount,
+    waitingTodayCount,
+  };
+}
+
+const HEALTH_PRIORITY: Record<TeacherHealthStatus, number> = {
+  session_error: 0,
+  needs_attention: 1,
+  not_scouted: 2,
+  waiting: 3,
+  done: 4,
+};
+
+export function sortOverviewRecords(
+  records: AdminTeacherOverviewRecord[]
+): AdminTeacherOverviewRecord[] {
+  return [...records].sort((a, b) => {
+    const rankA = HEALTH_PRIORITY[a.healthStatus] ?? 9;
+    const rankB = HEALTH_PRIORITY[b.healthStatus] ?? 9;
+    if (rankA !== rankB) return rankA - rankB;
+
+    const pendingA = a.todayDue + a.catchUpPending + a.blockedFailsCount;
+    const pendingB = b.todayDue + b.catchUpPending + b.blockedFailsCount;
+    if (pendingA !== pendingB) return pendingB - pendingA;
+
+    return a.fullName.localeCompare(b.fullName, "vi");
+  });
+}

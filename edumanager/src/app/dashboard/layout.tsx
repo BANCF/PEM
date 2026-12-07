@@ -271,7 +271,7 @@ export default function DashboardLayout({
             </div>
             
             <div className="flex items-center space-x-4">
-              <ClassHubAutoDaemon />
+              <ClassHubAutoDaemon globalEnabled={features.classhubAttendance} />
               <Notifications />
             </div>
           </header>

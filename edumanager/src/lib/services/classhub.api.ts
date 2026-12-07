@@ -60,6 +60,16 @@ import {
     runPool,
     unmarkClassCompletedInState
 } from './classhub/state';
+import {
+    ClasshubSessionError,
+    ClasshubUpstreamError,
+    DEFAULT_REQUEST_TIMEOUT_MS,
+    isSessionExpiredError,
+    isTransientHttpStatus,
+    isTransientNetworkError,
+    isUpstreamError,
+    retryTransient
+} from './classhub/http';
 
 const delay = (ms: number) => new Promise(res => setTimeout(res, ms));
 
@@ -93,6 +103,8 @@ export interface SubmitAttendanceResult {
     isCatchUp?: boolean;
     reason?: string;
     error?: string;
+    code?: string;
+    isTransient?: boolean;
     durationMs?: number;
     plan?: {
         role: TeacherRole;
@@ -122,6 +134,7 @@ export class ClasshubAPI {
     client: any;
     logBuffer: string[];
     state: ClasshubUserState;
+    deadlineTs?: number;
     private cachedHomeHtml: string | null = null;
 
     constructor(
@@ -159,12 +172,17 @@ export class ClasshubAPI {
                 baseURL: this.baseUrl,
                 jar: this.jar,
                 withCredentials: true,
+                timeout: DEFAULT_REQUEST_TIMEOUT_MS,
                 headers: {
                     'User-Agent':
                         'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
                 }
             })
         );
+    }
+
+    setDeadline(deadlineTs?: number): void {
+        this.deadlineTs = deadlineTs;
     }
 
     getMyIdentity(): TeacherIdentity {
@@ -190,66 +208,168 @@ export class ClasshubAPI {
         return `/${this.tenantId}/appstart/classhub/${clean}`;
     }
 
-    async clientGet(url: string): Promise<{ data?: string; status?: number; responseUrl?: string; error?: string }> {
+    async clientGet(
+        url: string
+    ): Promise<{ data?: string; status?: number; responseUrl?: string; error?: string; isTransient?: boolean; code?: string }> {
         const fullUrl = url.startsWith('http') ? url : `${this.baseUrl}${url}`;
         try {
-            const res = await this.client.get(fullUrl, { responseType: 'text' });
-            const responseUrl = res.request?.res?.responseUrl || fullUrl;
-            const text = typeof res.data === 'string' ? res.data : JSON.stringify(res.data);
-            return { data: text, status: res.status, responseUrl };
-        } catch (e: any) {
-            return { error: e.message, status: e.response?.status };
+            return await retryTransient(
+                async (_attempt, timeoutMs) => {
+                    try {
+                        const res = await this.client.get(fullUrl, {
+                            responseType: 'text',
+                            timeout: timeoutMs,
+                            validateStatus: () => true
+                        });
+                        const responseUrl = res.request?.res?.responseUrl || fullUrl;
+                        const text = typeof res.data === 'string' ? res.data : JSON.stringify(res.data ?? '');
+
+                        if (res.status === 401 || res.status === 403 || isLoginPage(responseUrl, text)) {
+                            return { data: text, status: res.status, responseUrl };
+                        }
+
+                        if (isTransientHttpStatus(res.status)) {
+                            return {
+                                error: `HTTP ${res.status}`,
+                                status: res.status,
+                                responseUrl,
+                                isTransient: true,
+                                code: 'UPSTREAM_UNAVAILABLE'
+                            };
+                        }
+
+                        if (res.status < 200 || res.status >= 300) {
+                            return {
+                                error: `HTTP ${res.status}`,
+                                status: res.status,
+                                responseUrl,
+                                data: text,
+                                code: `HTTP_${res.status}`
+                            };
+                        }
+
+                        return { data: text, status: res.status, responseUrl };
+                    } catch (e: any) {
+                        if (isTransientNetworkError(e) || e instanceof ClasshubUpstreamError) {
+                            return {
+                                error: e.message,
+                                status: e.response?.status,
+                                isTransient: true,
+                                code: e.code || 'UPSTREAM_UNAVAILABLE'
+                            };
+                        }
+                        return { error: e.message, status: e.response?.status };
+                    }
+                },
+                {
+                    maxRetries: 2,
+                    deadlineTs: this.deadlineTs,
+                    shouldRetryResult: r => Boolean(r?.isTransient),
+                    onRetry: (attempt, reason, waitMs) => {
+                        this.log(`⏳ [GET Retry #${attempt}] ${fullUrl} gặp ${reason}, thử lại sau ${waitMs}ms...`);
+                    }
+                }
+            );
+        } catch (err: any) {
+            return {
+                error: err?.message || 'Lỗi kết nối',
+                isTransient: isUpstreamError(err) || err instanceof ClasshubUpstreamError,
+                code: err?.code || 'UPSTREAM_UNAVAILABLE'
+            };
         }
     }
 
     /**
-     * Gửi RPC tới Ohke Server (chuẩn 3.8.11 rpcCallHeadlessV33, phát hiện SESSION_EXPIRED)
+     * Gửi RPC tới Ohke Server (chuẩn 3.8.11 rpcCallHeadlessV33, phát hiện SESSION_EXPIRED + retry lỗi tạm thời)
      */
     async rpcCall(endpoint: string, payload: any, extraHeaders?: Record<string, string>): Promise<any> {
         const normalized = this.normalizeEndpoint(endpoint);
         const fullUrl = normalized.startsWith('http') ? normalized : `${this.baseUrl}${normalized}`;
         try {
-            const res = await this.client.post(fullUrl, payload || {}, {
-                headers: {
-                    'Content-Type': 'application/json',
-                    'ohke-ajax': '1',
-                    'X-Requested-With': 'XMLHttpRequest',
-                    'User-Agent': 'Mozilla/5.0',
-                    ...(extraHeaders || {})
+            return await retryTransient(
+                async (_attempt, timeoutMs) => {
+                    try {
+                        const res = await this.client.post(fullUrl, payload || {}, {
+                            headers: {
+                                'Content-Type': 'application/json',
+                                'ohke-ajax': '1',
+                                'X-Requested-With': 'XMLHttpRequest',
+                                'User-Agent': 'Mozilla/5.0',
+                                ...(extraHeaders || {})
+                            },
+                            timeout: timeoutMs,
+                            responseType: 'text',
+                            validateStatus: () => true
+                        });
+
+                        const text = typeof res.data === 'string' ? res.data : JSON.stringify(res.data ?? '');
+                        const responseUrl = res.request?.res?.responseUrl || fullUrl;
+
+                        if (res.status === 401 || res.status === 403 || isLoginPage(responseUrl, text)) {
+                            return {
+                                status: 'error',
+                                type: 'error',
+                                code: 'SESSION_EXPIRED',
+                                error: 'Phiên đăng nhập đã hết hạn'
+                            };
+                        }
+
+                        if (isTransientHttpStatus(res.status)) {
+                            return {
+                                status: 'error',
+                                type: 'error',
+                                code: 'UPSTREAM_UNAVAILABLE',
+                                httpStatus: res.status,
+                                isTransient: true,
+                                error: `HTTP ${res.status}`
+                            };
+                        }
+
+                        if (res.status < 200 || res.status >= 300) {
+                            return {
+                                status: 'error',
+                                type: 'error',
+                                code: `HTTP_${res.status}`,
+                                error: `HTTP ${res.status}`
+                            };
+                        }
+
+                        if (typeof res.data === 'object' && res.data !== null) return res.data;
+                        try {
+                            return JSON.parse(text);
+                        } catch {
+                            return { html: text, isRawHtml: true };
+                        }
+                    } catch (err: any) {
+                        if (isTransientNetworkError(err) || err instanceof ClasshubUpstreamError) {
+                            return {
+                                status: 'error',
+                                type: 'error',
+                                code: err.code || 'UPSTREAM_UNAVAILABLE',
+                                isTransient: true,
+                                error: err.message
+                            };
+                        }
+                        return { status: 'error', type: 'error', error: err.message };
+                    }
                 },
-                responseType: 'text',
-                validateStatus: () => true
-            });
-
-            const text = typeof res.data === 'string' ? res.data : JSON.stringify(res.data ?? '');
-            const responseUrl = res.request?.res?.responseUrl || fullUrl;
-
-            if (res.status === 401 || res.status === 403 || isLoginPage(responseUrl, text)) {
-                return {
-                    status: 'error',
-                    type: 'error',
-                    code: 'SESSION_EXPIRED',
-                    error: 'Phiên đăng nhập đã hết hạn'
-                };
-            }
-
-            if (res.status < 200 || res.status >= 300) {
-                return {
-                    status: 'error',
-                    type: 'error',
-                    code: `HTTP_${res.status}`,
-                    error: `HTTP ${res.status}`
-                };
-            }
-
-            if (typeof res.data === 'object' && res.data !== null) return res.data;
-            try {
-                return JSON.parse(text);
-            } catch {
-                return { html: text, isRawHtml: true };
-            }
+                {
+                    maxRetries: 2,
+                    deadlineTs: this.deadlineTs,
+                    shouldRetryResult: r => Boolean(r?.isTransient),
+                    onRetry: (attempt, reason, waitMs) => {
+                        this.log(`⏳ [RPC Retry #${attempt}] ${normalized} gặp ${reason}, thử lại sau ${waitMs}ms...`);
+                    }
+                }
+            );
         } catch (err: any) {
-            return { status: 'error', type: 'error', error: err.message };
+            return {
+                status: 'error',
+                type: 'error',
+                code: err?.code || 'UPSTREAM_UNAVAILABLE',
+                isTransient: isUpstreamError(err) || err instanceof ClasshubUpstreamError,
+                error: err?.message || 'Lỗi RPC'
+            };
         }
     }
 
@@ -295,22 +415,34 @@ export class ClasshubAPI {
      * Nhận diện danh tính Giáo viên (ID + Tên) từ biến Ohke.worker (chuẩn 3.8.11 waitForIdentityV33).
      * Tuyệt đối không đoán/gán cứng tên: sai danh tính = điểm danh nhầm người khác.
      */
-    async autoHuntTeacherName(maxAttempts = 3): Promise<{ success: boolean; id?: string; name?: string; error?: string }> {
+    async autoHuntTeacherName(
+        maxAttempts = 3
+    ): Promise<{ success: boolean; id?: string; name?: string; code?: string; isTransient?: boolean; error?: string }> {
         if (this.teacherId && this.teacherName) {
             return { success: true, id: this.teacherId, name: this.teacherName };
         }
 
         this.log('🔍 Đang xác định danh tính Giáo viên (ID + Họ tên) từ Ohke.worker...');
+        let lastTransientError = '';
+
         for (let attempt = 0; attempt < maxAttempts; attempt++) {
+            if (this.deadlineTs && Date.now() + 1500 >= this.deadlineTs) {
+                lastTransientError = lastTransientError || 'Hết ngân sách thời gian xử lý';
+                break;
+            }
             try {
                 const res = await this.clientGet(`/${this.tenantId}/appstart/classhub/`);
                 if (res.status === 401 || res.status === 403 || isLoginPage(res.responseUrl, res.data)) {
                     const errMsg = 'Phiên đăng nhập ClassHub đã hết hạn (SESSION_EXPIRED).';
                     this.log(`❌ ${errMsg}`);
-                    return { success: false, error: errMsg };
+                    return { success: false, code: 'SESSION_EXPIRED', error: errMsg };
                 }
 
-                if (res.data) {
+                if (res.isTransient || res.code === 'UPSTREAM_UNAVAILABLE' || res.code === 'TIME_BUDGET_EXCEEDED') {
+                    lastTransientError = res.error || (res.status ? `HTTP ${res.status}` : 'UPSTREAM_UNAVAILABLE');
+                    this.log(`⚠️ Lần thử ${attempt + 1}/${maxAttempts} máy chủ ClassHub tạm lỗi: ${lastTransientError}`);
+                    if (res.code === 'TIME_BUDGET_EXCEEDED') break;
+                } else if (res.data) {
                     const found = readWorkerFromHtml(res.data);
                     if (found && (found.id || found.name)) {
                         this.teacherId = found.id;
@@ -322,12 +454,28 @@ export class ClasshubAPI {
                     }
                 }
             } catch (e: any) {
+                if (isUpstreamError(e)) {
+                    lastTransientError = e.message;
+                }
                 this.log(`⚠️ Lần thử ${attempt + 1}/${maxAttempts} lỗi khi lấy danh tính: ${e.message}`);
             }
 
             if (attempt < maxAttempts - 1) {
+                if (this.deadlineTs && Date.now() + 2000 >= this.deadlineTs) {
+                    break;
+                }
                 await delay(800);
             }
+        }
+
+        if (lastTransientError) {
+            this.log(`⚠️ Không xác định được danh tính do ClassHub tạm lỗi (${lastTransientError}).`);
+            return {
+                success: false,
+                code: 'UPSTREAM_UNAVAILABLE',
+                isTransient: true,
+                error: `Máy chủ ClassHub tạm lỗi (${lastTransientError})`
+            };
         }
 
         this.log('❌ Không xác định được danh tính Giáo viên từ Ohke.worker.');
@@ -338,6 +486,14 @@ export class ClasshubAPI {
         const res = await this.autoHuntTeacherName(3);
         const identity = this.getMyIdentity();
         if (!res.success || (!identity.id && !identity.name)) {
+            if (res.code === 'SESSION_EXPIRED') {
+                throw new ClasshubSessionError(res.error || 'Phiên đăng nhập ClassHub đã hết hạn (SESSION_EXPIRED).');
+            }
+            if (res.isTransient || res.code === 'UPSTREAM_UNAVAILABLE') {
+                throw new ClasshubUpstreamError(
+                    res.error || 'Máy chủ ClassHub tạm thời không phản hồi (502/timeout).'
+                );
+            }
             throw new Error(res.error || 'Không xác định được danh tính giáo viên đang đăng nhập.');
         }
         return identity;
@@ -369,10 +525,7 @@ export class ClasshubAPI {
         this.log(`🚀 [API SCANNER 3.8.11] Bắt đầu quét Thuần API (lùi ${daysBack} ngày -> tiến ${daysAhead} ngày)...`);
 
         const sessionExpired = () =>
-            Object.assign(new Error('Phiên đăng nhập đã hết hạn. Hãy kiểm tra lại kết nối ClassHub.'), {
-                fatal: true,
-                code: 'SESSION_EXPIRED'
-            });
+            new ClasshubSessionError('Phiên đăng nhập đã hết hạn. Hãy kiểm tra lại kết nối ClassHub.');
 
         const baseUrl = `/${this.tenantId}/appstart/classhub/`;
         let html = '';
@@ -381,12 +534,22 @@ export class ClasshubAPI {
             html = this.cachedHomeHtml;
             this.cachedHomeHtml = null; // Chỉ tái sử dụng 1 lần trong cùng phiên quét
         } else {
-            const res = await this.clientGet(baseUrl);
-            if (res.error || !res.data) {
-                throw new Error(`Không tải được trang ClassHub (${res.error || `HTTP ${res.status}`}).`);
+            if (this.deadlineTs && Date.now() >= this.deadlineTs) {
+                throw new ClasshubUpstreamError('Quá ngân sách thời gian quét lịch', undefined, 'TIME_BUDGET_EXCEEDED');
             }
+            const res = await this.clientGet(baseUrl);
             if (res.status === 401 || res.status === 403 || isLoginPage(res.responseUrl, res.data)) {
                 throw sessionExpired();
+            }
+            if (res.isTransient || res.code === 'UPSTREAM_UNAVAILABLE' || res.code === 'TIME_BUDGET_EXCEEDED') {
+                throw new ClasshubUpstreamError(
+                    `Không tải được trang ClassHub (${res.error || `HTTP ${res.status}`}).`,
+                    res.status,
+                    res.code === 'TIME_BUDGET_EXCEEDED' ? 'TIME_BUDGET_EXCEEDED' : 'UPSTREAM_UNAVAILABLE'
+                );
+            }
+            if (res.error || !res.data) {
+                throw new Error(`Không tải được trang ClassHub (${res.error || `HTTP ${res.status}`}).`);
             }
             html = res.data;
         }
@@ -481,6 +644,7 @@ export class ClasshubAPI {
         const allItems: any[] = [];
         const allFoundIds = new Set<string>();
         const failedTabs: string[] = [];
+        let upstreamFailedTabs = 0;
 
         const extractArray = (obj: any): any[] => {
             if (Array.isArray(obj)) {
@@ -613,6 +777,13 @@ export class ClasshubAPI {
                 };
 
                 while (true) {
+                    if (this.deadlineTs && Date.now() >= this.deadlineTs) {
+                        throw new ClasshubUpstreamError(
+                            'Quá ngân sách thời gian quét lịch',
+                            undefined,
+                            'TIME_BUDGET_EXCEEDED'
+                        );
+                    }
                     let payload: any;
                     let targetEndpoint = apiUrl;
                     let extraHeaders: Record<string, string> | undefined;
@@ -667,6 +838,13 @@ export class ClasshubAPI {
 
                     const res = await this.rpcCall(targetEndpoint, payload, extraHeaders);
                     if (res?.code === 'SESSION_EXPIRED') throw sessionExpired();
+                    if (res?.code === 'UPSTREAM_UNAVAILABLE' || res?.isTransient) {
+                        throw new ClasshubUpstreamError(
+                            `API ${apiUrl} tạm lỗi ${res.error} (Tab ${fieldSubformId}, trang ${page}).`,
+                            res.httpStatus,
+                            res.code === 'TIME_BUDGET_EXCEEDED' ? 'TIME_BUDGET_EXCEEDED' : 'UPSTREAM_UNAVAILABLE'
+                        );
+                    }
                     if (res?.status === 'error' && res?.code?.startsWith('HTTP_')) {
                         throw new Error(`API ${apiUrl} lỗi ${res.error} (Tab ${fieldSubformId}, trang ${page}).`);
                     }
@@ -696,6 +874,13 @@ export class ClasshubAPI {
                             'ohke-list-search': '1'
                         });
                         if (fbRes?.code === 'SESSION_EXPIRED') throw sessionExpired();
+                        if (fbRes?.code === 'UPSTREAM_UNAVAILABLE' || fbRes?.isTransient) {
+                            throw new ClasshubUpstreamError(
+                                `API ${apiUrl} tạm lỗi ${fbRes.error} (Tab ${fieldSubformId}, trang ${page}).`,
+                                fbRes.httpStatus,
+                                fbRes.code === 'TIME_BUDGET_EXCEEDED' ? 'TIME_BUDGET_EXCEEDED' : 'UPSTREAM_UNAVAILABLE'
+                            );
+                        }
                         const fbParsed = parsePageResponse(fbRes, page);
                         pageItems = fbParsed.pageItems;
                         hasMoreResult = fbParsed.hasMoreResult;
@@ -782,13 +967,26 @@ export class ClasshubAPI {
                     await delay(150);
                 }
             } catch (tabError: any) {
-                if (tabError.fatal) throw tabError;
+                if (
+                    tabError?.fatal ||
+                    tabError instanceof ClasshubSessionError ||
+                    isSessionExpiredError(tabError) ||
+                    tabError?.code === 'TIME_BUDGET_EXCEEDED'
+                ) {
+                    throw tabError;
+                }
+                if (isUpstreamError(tabError)) upstreamFailedTabs++;
                 failedTabs.push(`Tab ${tab.id}: ${tabError.message}`);
                 this.log(`⚠️ [API SCANNER] Bỏ qua Tab ${tab.id}: ${tabError.message}`);
             }
         }
 
         if (failedTabs.length === uniqueTabs.length) {
+            if (upstreamFailedTabs === failedTabs.length) {
+                throw new ClasshubUpstreamError(
+                    `Máy chủ ClassHub tạm lỗi trên toàn bộ ${failedTabs.length} tab. ${failedTabs[0] || ''}`
+                );
+            }
             throw new Error(`Không quét được tab lớp nào (${failedTabs.length} tab lỗi). ${failedTabs[0] || ''}`);
         }
 
@@ -893,9 +1091,12 @@ export class ClasshubAPI {
         masterKey: string | number,
         sourceApi?: string,
         onRetry?: (attempt: number) => void
-    ): Promise<{ records: any[]; classUpdateTime: string }> {
+    ): Promise<{ records: any[]; classUpdateTime: string; upstreamFailed: boolean; upstreamError?: string }> {
         let records: any[] = [];
         let classUpdateTime = '';
+        let sawUpstreamError = false;
+        let lastUpstreamError = '';
+        let sawNonErrorResponse = false;
 
         const addRecords = (arr: any[]) => {
             for (const r of arr || []) {
@@ -923,6 +1124,23 @@ export class ClasshubAPI {
             }
         };
 
+        const inspectAndRead = (res: any) => {
+            if (!res) return;
+            if (res?.code === 'SESSION_EXPIRED') {
+                throw new ClasshubSessionError(res.error || 'Phiên đăng nhập đã hết hạn');
+            }
+            if (res?.isTransient || res?.code === 'UPSTREAM_UNAVAILABLE') {
+                sawUpstreamError = true;
+                lastUpstreamError = res.error || res.code || 'UPSTREAM_UNAVAILABLE';
+                return;
+            }
+            if (res?.status === 'error') {
+                return;
+            }
+            sawNonErrorResponse = true;
+            readResponse(res);
+        };
+
         const fetchPayload = {
             master_key: String(masterKey),
             father_master_key: String(masterKey),
@@ -941,27 +1159,49 @@ export class ClasshubAPI {
 
         const MAX_HUNT_RETRIES = 2;
         for (let attempt = 0; attempt <= MAX_HUNT_RETRIES; attempt++) {
+            if (this.deadlineTs && Date.now() >= this.deadlineTs) {
+                sawUpstreamError = true;
+                lastUpstreamError = lastUpstreamError || 'TIME_BUDGET_EXCEEDED';
+                break;
+            }
             records = [];
             try {
-                readResponse(await this.rpcCall(TEACHER_LIST_DOMAIN + 'Model', fetchPayload));
-            } catch {
-                // Ignore network glitch
+                inspectAndRead(await this.rpcCall(TEACHER_LIST_DOMAIN + 'Model', fetchPayload));
+            } catch (err: any) {
+                if (isSessionExpiredError(err)) throw err;
+                if (isUpstreamError(err)) {
+                    sawUpstreamError = true;
+                    lastUpstreamError = err?.message || 'UPSTREAM_UNAVAILABLE';
+                }
             }
             for (const vEndpoint of viewerEndpoints) {
+                if (this.deadlineTs && Date.now() >= this.deadlineTs) break;
                 try {
-                    readResponse(await this.rpcCall(vEndpoint, { id: String(masterKey) }));
-                } catch {
-                    // Ignore network glitch
+                    inspectAndRead(await this.rpcCall(vEndpoint, { id: String(masterKey) }));
+                } catch (err: any) {
+                    if (isSessionExpiredError(err)) throw err;
+                    if (isUpstreamError(err)) {
+                        sawUpstreamError = true;
+                        lastUpstreamError = err?.message || 'UPSTREAM_UNAVAILABLE';
+                    }
                 }
             }
             if (records.length > 0) break;
             if (attempt < MAX_HUNT_RETRIES) {
+                if (this.deadlineTs && Date.now() + 1500 >= this.deadlineTs) {
+                    break;
+                }
                 if (onRetry) onRetry(attempt + 1);
                 await delay(800);
             }
         }
 
-        return { records, classUpdateTime };
+        return {
+            records,
+            classUpdateTime,
+            upstreamFailed: records.length === 0 && sawUpstreamError && !sawNonErrorResponse,
+            upstreamError: lastUpstreamError || undefined
+        };
     }
 
     /**
@@ -1064,6 +1304,19 @@ export class ClasshubAPI {
             lockAcquired = true;
         }
 
+        let sawUpstreamError = false;
+        let lastUpstreamError = '';
+        const trackRpc = (res: any) => {
+            if (res?.code === 'SESSION_EXPIRED') {
+                throw new ClasshubSessionError(res.error || 'Phiên đăng nhập đã hết hạn');
+            }
+            if (res?.isTransient || res?.code === 'UPSTREAM_UNAVAILABLE') {
+                sawUpstreamError = true;
+                lastUpstreamError = res.error || res.code || 'UPSTREAM_UNAVAILABLE';
+            }
+            return res;
+        };
+
         try {
             clog(`⚡ Đang xử lý điểm danh tiết [${classHourCode || masterKey}]${options.dryRun ? ' (CHẾ ĐỘ CHẠY THỬ DRY-RUN)' : ''}...`);
 
@@ -1071,6 +1324,21 @@ export class ClasshubAPI {
             const hunt = await this.huntTeacherRecords(masterKey, classItem?.sourceApi, n =>
                 clog(`🔄 [COLD SESSION RETRY] Chưa bắt được bản ghi GV nào. Chờ 800ms rồi thử lại (lần ${n})...`)
             );
+            if (hunt.upstreamFailed) {
+                const upErr = hunt.upstreamError || '502/timeout';
+                clog(`⚠️ Máy chủ ClassHub tạm lỗi khi đọc danh sách GV (${upErr}). Dừng tiết này để tránh chốt thiếu tick.`);
+                return {
+                    success: false,
+                    status: 'failed',
+                    class: masterKey,
+                    label,
+                    role: myRole,
+                    isTransient: true,
+                    code: 'UPSTREAM_UNAVAILABLE',
+                    error: `Máy chủ ClassHub tạm lỗi khi đọc danh sách GV (${upErr})`,
+                    durationMs: Date.now() - startTime
+                };
+            }
             if (hunt.classUpdateTime) {
                 classUpdateTime = hunt.classUpdateTime;
                 currentEntity.update_time = classUpdateTime;
@@ -1080,7 +1348,7 @@ export class ClasshubAPI {
             let teacherSheetData: any = null;
             let teacherSheetEnv: any = null;
             try {
-                const teacherSheetRes = await this.rpcSheetViewer(TEACHER_SHEET_DOMAIN, masterKey);
+                const teacherSheetRes = trackRpc(await this.rpcSheetViewer(TEACHER_SHEET_DOMAIN, masterKey));
                 teacherSheetHtml = (teacherSheetRes && teacherSheetRes.html) || '';
                 teacherSheetData =
                     parseViewerJson(teacherSheetHtml, 'data').find(d => d && String(d.id) === String(masterKey)) ||
@@ -1088,8 +1356,12 @@ export class ClasshubAPI {
                     (teacherSheetRes && teacherSheetRes.data) ||
                     null;
                 teacherSheetEnv = parseViewerJson(teacherSheetHtml, 'env')[0] || null;
-            } catch {
-                // Ignore preflight sheet viewer error; fallback to list entity
+            } catch (err: any) {
+                if (isSessionExpiredError(err)) throw err;
+                if (isUpstreamError(err)) {
+                    sawUpstreamError = true;
+                    lastUpstreamError = err?.message || 'UPSTREAM_UNAVAILABLE';
+                }
             }
 
             if (teacherSheetData) {
@@ -1292,18 +1564,18 @@ export class ClasshubAPI {
                     }
                 };
 
-                let resUnlock = await this.rpcCall(TEACHER_SHEET_DOMAIN + 'jsonPostTransition', unlockPayload);
+                let resUnlock = trackRpc(await this.rpcCall(TEACHER_SHEET_DOMAIN + 'jsonPostTransition', unlockPayload));
                 if (!transitionReached(resUnlock, unlockPayload.end_state)) {
-                    resUnlock = await this.rpcCall(exactTransitionEndpoint, unlockPayload);
+                    resUnlock = trackRpc(await this.rpcCall(exactTransitionEndpoint, unlockPayload));
                 }
                 if (!transitionReached(resUnlock, unlockPayload.end_state)) {
-                    resUnlock = await this.rpcCall(TEACHER_LIST_DOMAIN + 'jsonPostTransition', unlockPayload);
+                    resUnlock = trackRpc(await this.rpcCall(TEACHER_LIST_DOMAIN + 'jsonPostTransition', unlockPayload));
                 }
 
                 let unlockVerified = transitionReached(resUnlock, unlockPayload.end_state);
                 if (!unlockVerified) {
                     try {
-                        const afterUnlockRes = await this.rpcSheetViewer(TEACHER_SHEET_DOMAIN, masterKey);
+                        const afterUnlockRes = trackRpc(await this.rpcSheetViewer(TEACHER_SHEET_DOMAIN, masterKey));
                         const afterData =
                             (afterUnlockRes?.html &&
                                 (parseViewerJson(afterUnlockRes.html, 'data').find(
@@ -1322,8 +1594,12 @@ export class ClasshubAPI {
                                 unlockVerified = true;
                             }
                         }
-                    } catch {
-                        // Ignore check error
+                    } catch (err: any) {
+                        if (isSessionExpiredError(err)) throw err;
+                        if (isUpstreamError(err)) {
+                            sawUpstreamError = true;
+                            lastUpstreamError = err?.message || 'UPSTREAM_UNAVAILABLE';
+                        }
                     }
                 }
 
@@ -1343,6 +1619,10 @@ export class ClasshubAPI {
 
                     // Đọc lại bản ghi GV lấy update_time mới (chống lỗi ERR_ACS_STATE_CHANGED)
                     const fresh = await this.huntTeacherRecords(masterKey, classItem?.sourceApi);
+                    if (fresh.upstreamFailed) {
+                        sawUpstreamError = true;
+                        lastUpstreamError = fresh.upstreamError || 'UPSTREAM_UNAVAILABLE';
+                    }
                     if (fresh.classUpdateTime) classUpdateTime = fresh.classUpdateTime;
                     for (const pt of pendingTeachersToTick) {
                         const fr = fresh.records.find(r => String(r.id) === pt.id);
@@ -1360,7 +1640,7 @@ export class ClasshubAPI {
                     let freshSheetData: any = null;
                     let freshEnv: any = null;
                     try {
-                        const resTeacherSheet = await this.rpcSheetViewer(TEACHER_SHEET_DOMAIN, masterKey);
+                        const resTeacherSheet = trackRpc(await this.rpcSheetViewer(TEACHER_SHEET_DOMAIN, masterKey));
                         if (resTeacherSheet?.html) {
                             freshSheetData =
                                 parseViewerJson(resTeacherSheet.html, 'data').find(
@@ -1371,8 +1651,12 @@ export class ClasshubAPI {
                             freshEnv = parseViewerJson(resTeacherSheet.html, 'env')[0] || null;
                         }
                         if (!freshSheetData && resTeacherSheet?.data) freshSheetData = resTeacherSheet.data;
-                    } catch {
-                        // Ignore viewer refresh error
+                    } catch (err: any) {
+                        if (isSessionExpiredError(err)) throw err;
+                        if (isUpstreamError(err)) {
+                            sawUpstreamError = true;
+                            lastUpstreamError = err?.message || 'UPSTREAM_UNAVAILABLE';
+                        }
                     }
 
                     if (freshSheetData) {
@@ -1411,15 +1695,17 @@ export class ClasshubAPI {
                     };
 
                     try {
-                        let res2 = await this.rpcCall(TEACHER_SHEET_DOMAIN + 'jsonPostTransition', payloadApi2);
+                        let res2 = trackRpc(await this.rpcCall(TEACHER_SHEET_DOMAIN + 'jsonPostTransition', payloadApi2));
                         if (!transitionReached(res2, payloadApi2.end_state) && classItem?.sourceApi) {
-                            res2 = await this.rpcCall(
-                                classItem.sourceApi.replace('_Model', '_jsonPostTransition'),
-                                payloadApi2
+                            res2 = trackRpc(
+                                await this.rpcCall(
+                                    classItem.sourceApi.replace('_Model', '_jsonPostTransition'),
+                                    payloadApi2
+                                )
                             );
                         }
                         if (!transitionReached(res2, payloadApi2.end_state)) {
-                            res2 = await this.rpcCall(TEACHER_LIST_DOMAIN + 'jsonPostTransition', payloadApi2);
+                            res2 = trackRpc(await this.rpcCall(TEACHER_LIST_DOMAIN + 'jsonPostTransition', payloadApi2));
                         }
                         if (res2?.data) Object.assign(currentEntity, res2.data);
 
@@ -1428,7 +1714,7 @@ export class ClasshubAPI {
                             return true;
                         }
 
-                        const verifySheet = await this.rpcSheetViewer(TEACHER_SHEET_DOMAIN, masterKey);
+                        const verifySheet = trackRpc(await this.rpcSheetViewer(TEACHER_SHEET_DOMAIN, masterKey));
                         const verifyData =
                             (verifySheet?.html &&
                                 (parseViewerJson(verifySheet.html, 'data').find(
@@ -1456,6 +1742,11 @@ export class ClasshubAPI {
                             clog(`  ├─ ❌ Không thể khoá Sổ GV (${describeTransition(res2)}).`);
                         }
                     } catch (e2: any) {
+                        if (isSessionExpiredError(e2)) throw e2;
+                        if (isUpstreamError(e2)) {
+                            sawUpstreamError = true;
+                            lastUpstreamError = e2?.message || 'UPSTREAM_UNAVAILABLE';
+                        }
                         clog(`  ├─ ❌ Lỗi khi Chốt sổ GV: ${e2.message}`);
                     }
                 }
@@ -1464,6 +1755,7 @@ export class ClasshubAPI {
 
             // ---- 3 + 4/5. TICK CÓ MẶT CHO MÌNH & BẮT BUỘC KHOÁ LẠI NẾU ĐÃ MỞ ----
             let teacherLockOk = true;
+            let sessionExpiredInTick = false;
             try {
                 if (!tickFailed) {
                     for (const t of pendingTeachersToTick) {
@@ -1492,9 +1784,8 @@ export class ClasshubAPI {
                         };
 
                         try {
-                            const res1 = await this.rpcCall(
-                                TEACHER_LIST_DOMAIN + 'jsonPostTransition',
-                                payloadTeacherTick
+                            const res1 = trackRpc(
+                                await this.rpcCall(TEACHER_LIST_DOMAIN + 'jsonPostTransition', payloadTeacherTick)
                             );
                             if (res1 && res1.type === 'success') {
                                 clog(`  ├─ ✔️ Tick Có mặt thành công cho bản ghi ${t.id}.`);
@@ -1507,13 +1798,21 @@ export class ClasshubAPI {
                                         : `  ├─ ❌ Không thể Tick cá nhân (Code: ${code})`
                                 );
                             }
-                        } catch {
+                        } catch (err: any) {
+                            if (isSessionExpiredError(err)) {
+                                sessionExpiredInTick = true;
+                                throw err;
+                            }
+                            if (isUpstreamError(err)) {
+                                sawUpstreamError = true;
+                                lastUpstreamError = err?.message || 'UPSTREAM_UNAVAILABLE';
+                            }
                             tickFailed = true;
                         }
                     }
                 }
             } finally {
-                if (didUnlockMaster) {
+                if (didUnlockMaster && !sessionExpiredInTick) {
                     clog(`⏳ [Bước 2] Khoá lại Sổ Giáo viên (ACCEPTED) sau khi mở khoá...`);
                     teacherLockOk = await lockTeacherSheetWithVerify();
                 }
@@ -1557,9 +1856,13 @@ export class ClasshubAPI {
                     clog(`🔄 Đang thử chốt Học sinh theo: [${checkMode.name}]...`);
 
                     try {
-                        await this.rpcCall(checkMode.endpoint, { id: String(masterKey) });
-                    } catch {
-                        // Ignore bttAction error
+                        trackRpc(await this.rpcCall(checkMode.endpoint, { id: String(masterKey) }));
+                    } catch (err: any) {
+                        if (isSessionExpiredError(err)) throw err;
+                        if (isUpstreamError(err)) {
+                            sawUpstreamError = true;
+                            lastUpstreamError = err?.message || 'UPSTREAM_UNAVAILABLE';
+                        }
                     }
 
                     const realEnv: any = {
@@ -1569,7 +1872,7 @@ export class ClasshubAPI {
                     };
 
                     try {
-                        const resRefresh = await this.rpcSheetViewer(STUDENT_SHEET_DOMAIN, masterKey);
+                        const resRefresh = trackRpc(await this.rpcSheetViewer(STUDENT_SHEET_DOMAIN, masterKey));
                         if (resRefresh) {
                             if (resRefresh.html) {
                                 const viewerData =
@@ -1590,8 +1893,12 @@ export class ClasshubAPI {
                                 if (resRefresh.data.update_time) currentEntity.update_time = resRefresh.data.update_time;
                             }
                         }
-                    } catch {
-                        // Ignore viewer refresh error
+                    } catch (err: any) {
+                        if (isSessionExpiredError(err)) throw err;
+                        if (isUpstreamError(err)) {
+                            sawUpstreamError = true;
+                            lastUpstreamError = err?.message || 'UPSTREAM_UNAVAILABLE';
+                        }
                     }
 
                     const payloadApi4 = {
@@ -1608,11 +1915,13 @@ export class ClasshubAPI {
                     };
 
                     try {
-                        let res4 = await this.rpcCall(STUDENT_SHEET_DOMAIN + 'jsonPostTransition', payloadApi4);
+                        let res4 = trackRpc(await this.rpcCall(STUDENT_SHEET_DOMAIN + 'jsonPostTransition', payloadApi4));
                         if (!transitionReached(res4, payloadApi4.end_state) && classItem?.sourceApi) {
-                            res4 = await this.rpcCall(
-                                classItem.sourceApi.replace('_Model', '_jsonPostTransition'),
-                                payloadApi4
+                            res4 = trackRpc(
+                                await this.rpcCall(
+                                    classItem.sourceApi.replace('_Model', '_jsonPostTransition'),
+                                    payloadApi4
+                                )
                             );
                         }
                         if (res4) {
@@ -1637,8 +1946,12 @@ export class ClasshubAPI {
                                 );
                             }
                         }
-                    } catch {
-                        // Ignore transition exception
+                    } catch (err: any) {
+                        if (isSessionExpiredError(err)) throw err;
+                        if (isUpstreamError(err)) {
+                            sawUpstreamError = true;
+                            lastUpstreamError = err?.message || 'UPSTREAM_UNAVAILABLE';
+                        }
                     }
                 }
             }
@@ -1648,7 +1961,7 @@ export class ClasshubAPI {
                 clog(`⚠️ Các API Tier không xác nhận thành công. Chờ 0.6s kiểm tra chéo...`);
                 await delay(600);
                 try {
-                    const check = await this.rpcSheetViewer(STUDENT_SHEET_DOMAIN, masterKey);
+                    const check = trackRpc(await this.rpcSheetViewer(STUDENT_SHEET_DOMAIN, masterKey));
                     const checkData =
                         (check &&
                             check.html &&
@@ -1666,8 +1979,12 @@ export class ClasshubAPI {
                             `⛔ Tiết [${classHourCode || masterKey}] đã bị nhà trường đóng sổ cứng (class_is_not_close=0).`
                         );
                     }
-                } catch {
-                    // Ignore check error
+                } catch (err: any) {
+                    if (isSessionExpiredError(err)) throw err;
+                    if (isUpstreamError(err)) {
+                        sawUpstreamError = true;
+                        lastUpstreamError = err?.message || 'UPSTREAM_UNAVAILABLE';
+                    }
                 }
             }
 
@@ -1709,7 +2026,7 @@ export class ClasshubAPI {
                 };
             }
 
-            if (!isRetry && !isHardClosedBySchool) {
+            if (!isRetry && !isHardClosedBySchool && !(this.deadlineTs && Date.now() + 4000 >= this.deadlineTs)) {
                 const retryDelayMs = 1200 + Math.floor(Math.random() * 1200);
                 clog(`🔄 [TỰ ĐỘNG BẮN LẠI] Lần 1 thất bại. Đang thử bắn lại lần 2 sau ${(retryDelayMs / 1000).toFixed(1)}s...`);
                 await delay(retryDelayMs);
@@ -1723,6 +2040,24 @@ export class ClasshubAPI {
             }
 
             if (!isHardClosedBySchool) {
+                if (sawUpstreamError || isUpstreamError(failureReason)) {
+                    const upMsg = lastUpstreamError || failureReason || '502/timeout';
+                    clog(
+                        `⚠️ Cảnh báo: Tiết [${classHourCode || masterKey}] tạm gián đoạn do ClassHub (${upMsg}) — không trừ vào giới hạn lỗi/ngày.`
+                    );
+                    return {
+                        success: false,
+                        status: 'failed',
+                        class: masterKey,
+                        label,
+                        role: myRole,
+                        isCatchUp,
+                        isTransient: true,
+                        code: 'UPSTREAM_UNAVAILABLE',
+                        error: `Máy chủ ClassHub tạm lỗi (${upMsg})`,
+                        durationMs: Date.now() - startTime
+                    };
+                }
                 const fails = recordClassFailureInState(this.state, masterKey);
                 if (fails >= MAX_FAILS_PER_DAY) {
                     clog(`⛔ Tiết [${label}] lỗi ${fails} lần hôm nay -> tạm dừng tới mai, hãy kiểm tra tay.`);
@@ -1742,6 +2077,24 @@ export class ClasshubAPI {
                 durationMs: Date.now() - startTime
             };
         } catch (err: any) {
+            if (isSessionExpiredError(err)) {
+                throw err;
+            }
+            if (sawUpstreamError || isUpstreamError(err)) {
+                const upMsg = lastUpstreamError || err?.message || '502/timeout';
+                clog(`⚠️ Lỗi tạm thời từ ClassHub ở tiết ${masterKey}: ${upMsg}`);
+                return {
+                    success: false,
+                    status: 'failed',
+                    class: masterKey,
+                    label,
+                    role: myRole,
+                    isTransient: true,
+                    code: err?.code || 'UPSTREAM_UNAVAILABLE',
+                    error: `Máy chủ ClassHub tạm lỗi (${upMsg})`,
+                    durationMs: Date.now() - startTime
+                };
+            }
             clog(`❌ Lỗi Sniper tiết ${masterKey}: ${err.message}`);
             recordClassFailureInState(this.state, masterKey);
             return {

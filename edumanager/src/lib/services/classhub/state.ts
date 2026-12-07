@@ -24,7 +24,8 @@ export const GHOST_CACHE_TTL_MS = 14 * 24 * 60 * 60 * 1000; // 14 ngày
 export const DEFAULT_CATCH_UP_DAYS = 30;
 export const CATCH_UP_DAYS = 30;
 export const MAX_FAILS_PER_DAY = 3;
-export const ATTENDANCE_CONCURRENCY = 5;
+export const ATTENDANCE_CONCURRENCY = 2;
+export const SESSION_ERROR_COOLDOWN_MS = 6 * 60 * 60 * 1000; // 6 giờ tạm nghỉ khi tài khoản hết phiên/sai mật khẩu
 
 export interface UpcomingClassItem {
     key: string;
@@ -45,6 +46,8 @@ export interface ClasshubUserState {
     failures: Record<string, { day: string; count: number }>;
     lastRunDate?: string;
     runLockUntil?: number;
+    sessionBlockedUntil?: number;
+    sessionErrorMessage?: string;
     // Cấu hình Auto giống hệt Extension 3.8.11
     dailyCronEnabled?: boolean;
     inClassAutoEnabled?: boolean;
@@ -97,6 +100,8 @@ export interface ClassifyResult {
 export const createEmptyState = (): ClasshubUserState => ({
     completed: {},
     failures: {},
+    sessionBlockedUntil: 0,
+    sessionErrorMessage: '',
     dailyCronEnabled: true,
     inClassAutoEnabled: true,
     catchUpDays: DEFAULT_CATCH_UP_DAYS,
@@ -134,11 +139,16 @@ export const pruneState = (raw?: Partial<ClasshubUserState> | null): ClasshubUse
             ? rawCatchUp
             : DEFAULT_CATCH_UP_DAYS;
 
+    const sessionBlockedUntil = Number(raw?.sessionBlockedUntil || 0);
+    const hasActiveSessionBlock = Number.isFinite(sessionBlockedUntil) && sessionBlockedUntil > now;
+
     const cleaned: ClasshubUserState = {
         completed,
         failures,
         lastRunDate: raw?.lastRunDate || '',
         runLockUntil: raw?.runLockUntil || 0,
+        sessionBlockedUntil: hasActiveSessionBlock ? sessionBlockedUntil : 0,
+        sessionErrorMessage: hasActiveSessionBlock ? String(raw?.sessionErrorMessage || '') : '',
         dailyCronEnabled: raw?.dailyCronEnabled !== undefined ? Boolean(raw.dailyCronEnabled) : true,
         inClassAutoEnabled: raw?.inClassAutoEnabled !== undefined ? Boolean(raw.inClassAutoEnabled) : true,
         catchUpDays,
@@ -149,6 +159,14 @@ export const pruneState = (raw?: Partial<ClasshubUserState> | null): ClasshubUse
     };
 
     return JSON.parse(JSON.stringify(cleaned));
+};
+
+export const isSessionBlockedInState = (
+    state?: Partial<ClasshubUserState> | null,
+    now = Date.now()
+): boolean => {
+    const blockedUntil = Number(state?.sessionBlockedUntil || 0);
+    return Number.isFinite(blockedUntil) && blockedUntil > now;
 };
 
 export const isClassCachedInState = (state: ClasshubUserState, masterKey: string): boolean =>

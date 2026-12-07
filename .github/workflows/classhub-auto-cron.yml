@@ -15,10 +15,26 @@ jobs:
     steps:
       - name: Trigger Server-Side ClassHub Auto-Attendance (Multi-Batch Support for 43+ Teachers)
         run: |
+          CONSECUTIVE_HTTP_ERR=0
           for attempt in 1 2 3 4 5 6 7 8 9 10; do
             echo "=== Batch attempt #$attempt ==="
             RESPONSE=$(curl -sS --max-time 65 "https://pem-snowy.vercel.app/api/cron/classhub-auto?key=pem-classhub-auto-cron" || echo '{"error":"timeout"}')
             echo "$RESPONSE"
+            if echo "$RESPONSE" | grep -q '"upstreamUnavailable":true'; then
+              echo "⚠️ ClassHub (idcloud.vn) đang quá tải (Circuit Breaker kích hoạt), dừng sớm để đợi nhịp kế tiếp."
+              break
+            fi
+            if ! echo "$RESPONSE" | grep -q '"success":true'; then
+              CONSECUTIVE_HTTP_ERR=$((CONSECUTIVE_HTTP_ERR + 1))
+              echo "⚠️ Phản hồi không hợp lệ hoặc lỗi mạng/timeout ($CONSECUTIVE_HTTP_ERR/2)"
+              if [ "$CONSECUTIVE_HTTP_ERR" -ge 2 ]; then
+                echo "⛔ Dừng vòng lặp sau 2 lần lỗi liên tiếp."
+                break
+              fi
+              sleep 3
+              continue
+            fi
+            CONSECUTIVE_HTTP_ERR=0
             if echo "$RESPONSE" | grep -q '"remainingTasks":0'; then
               echo "✅ All eligible teachers are up to date!"
               break
@@ -27,5 +43,5 @@ jobs:
               echo "✅ All eligible teachers are up to date!"
               break
             fi
-            sleep 2
+            sleep 3
           done

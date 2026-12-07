@@ -1,10 +1,13 @@
 import { NextResponse } from "next/server";
 import { adminDb } from "@/lib/firebase/admin";
 import { ClassHubService } from "@/lib/services/classhub.service";
+import { isUpstreamError } from "@/lib/services/classhub/http";
 import { selectNonConflictingCronBatch, type CronTaskDueItem } from "@/lib/services/classhub/multiTeacher";
-import { pruneState, runPool } from "@/lib/services/classhub/state";
+import { isSessionBlockedInState, pruneState, runPool } from "@/lib/services/classhub/state";
 
 export const maxDuration = 60;
+const HARD_DEADLINE_MS = 44 * 1000;
+const START_TASK_BUDGET_MS = 22 * 1000;
 
 function getVietnamNow() {
   const now = new Date();
@@ -79,6 +82,7 @@ export async function GET(request: Request) {
     const tasks: TeacherTask[] = [];
     let eligibleTeachers = 0;
     let upToDateTeachers = 0;
+    let sessionBlockedTeachers = 0;
 
     usersSnap.forEach((doc: any) => {
       const data = doc.data() || {};
@@ -94,6 +98,10 @@ export async function GET(request: Request) {
       // pruneState mặc định bật sẵn dailyCronEnabled = true & inClassAutoEnabled = true
       // cho mọi giáo viên đã có quyền và đã liên kết tài khoản ClassHub!
       const state = pruneState(data.classhubAttendanceState);
+      if (isSessionBlockedInState(state, ts)) {
+        sessionBlockedTeachers++;
+        return;
+      }
       if (!state.dailyCronEnabled && !state.inClassAutoEnabled) {
         upToDateTeachers++;
         return;
@@ -101,9 +109,11 @@ export async function GET(request: Request) {
 
       const hasScoutedToday =
         state.lastScoutDate === ymd && Array.isArray(state.upcomingClasses?.items);
+      const hasCachedUpcoming =
+        Array.isArray(state.upcomingClasses?.items) && state.upcomingClasses!.items.length > 0;
 
       const uncompletedItems =
-        hasScoutedToday
+        hasCachedUpcoming
           ? state.upcomingClasses!.items.filter((it: any) => {
               const isDone = Boolean(state.completed?.[it.key]);
               const failCount = state.failures?.[it.key]?.count || 0;
@@ -127,7 +137,20 @@ export async function GET(request: Request) {
       const needsDailyScout =
         Boolean(state.inClassAutoEnabled) && !hasScoutedToday;
 
-      if (dueItems.length > 0) {
+      if (!hasScoutedToday && dueItems.length > 0 && state.inClassAutoEnabled) {
+        tasks.push({
+          uid: doc.id,
+          fullName: data.fullName || data.email || doc.id,
+          priority: 1,
+          action: "scout_only",
+          dueCount: dueItems.length,
+          dueItems: dueItems.map((it: any) => ({
+            key: String(it.key),
+            role: it.role,
+            isMultiTeacher: Boolean(it.isMultiTeacher),
+          })),
+        });
+      } else if (hasScoutedToday && dueItems.length > 0) {
         tasks.push({
           uid: doc.id,
           fullName: data.fullName || data.email || doc.id,
@@ -194,20 +217,36 @@ export async function GET(request: Request) {
         vnTime: `${ymd} ${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`,
         eligibleTeachers,
         upToDateTeachers,
+        sessionBlockedTeachers,
         processedCount: 0,
+        remainingTasks: 0,
+        upstreamUnavailable: false,
         message: "Tất cả giáo viên đều đã cập nhật lịch & điểm danh đầy đủ đến thời điểm hiện tại.",
       });
     }
 
     // 3. Loại bỏ xung đột cùng 1 mã tiết giữa GV chính & Trợ giảng trong cùng lô, giới hạn 4 GV/nhịp
-    const TIME_BUDGET_MS = 34 * 1000;
+    const hardDeadlineTs = startTs + HARD_DEADLINE_MS;
     const { selected: batchTasks, deferredConflicts } = selectNonConflictingCronBatch(tasks, 4);
     const summaryDetails: any[] = [];
+    let consecutiveUpstreamErrors = 0;
+    let circuitOpen = false;
+
+    const recordUpstreamResult = (isUpstream: boolean) => {
+      if (isUpstream) {
+        consecutiveUpstreamErrors++;
+        if (consecutiveUpstreamErrors >= 2) {
+          circuitOpen = true;
+        }
+      } else {
+        consecutiveUpstreamErrors = 0;
+      }
+    };
 
     await runPool(
       batchTasks,
       async (task) => {
-        if (Date.now() - startTs >= TIME_BUDGET_MS) {
+        if (circuitOpen || Date.now() - startTs >= START_TASK_BUDGET_MS) {
           summaryDetails.push({
             uid: task.uid,
             fullName: task.fullName,
@@ -221,22 +260,31 @@ export async function GET(request: Request) {
           if (task.action === "scout_only") {
             const scoutRes = await ClassHubService.fetchClasses(task.uid, false, undefined, {
               triggerSource: "cron",
+              deadlineTs: hardDeadlineTs,
             });
             const readyList = Array.isArray(scoutRes.data) ? scoutRes.data : [];
-            // Nếu quét lịch đầu ngày phát hiện có tiết cần điểm danh ngay -> truyền thẳng targetClasses (không quét lại lần 2!)
-            if (readyList.length > 0 && Date.now() - startTs < TIME_BUDGET_MS) {
+            // Nếu quét lịch đầu ngày phát hiện có tiết cần điểm danh ngay -> truyền thẳng targetClasses + sessionCookie
+            if (readyList.length > 0 && !circuitOpen && hardDeadlineTs - Date.now() > 10_000) {
               const attendRes = await ClassHubService.pushAttendance(task.uid, {
                 triggerSource: "cron",
                 targetClasses: readyList.map((c: any) => c.raw_classItem).filter(Boolean),
+                deadlineTs: hardDeadlineTs,
+                sessionCookie: (scoutRes as any).sessionCookie,
               });
+              const up = Boolean(
+                (attendRes as any)?.upstreamUnavailable || (attendRes as any)?.code === "UPSTREAM_UNAVAILABLE"
+              );
+              recordUpstreamResult(up);
               summaryDetails.push({
                 uid: task.uid,
                 fullName: task.fullName,
                 action: "scout_and_attend",
                 success: attendRes.success,
+                upstreamUnavailable: up || undefined,
                 message: attendRes.message,
               });
             } else {
+              recordUpstreamResult(false);
               summaryDetails.push({
                 uid: task.uid,
                 fullName: task.fullName,
@@ -250,32 +298,43 @@ export async function GET(request: Request) {
             const triggerSource = task.action === "attend_1615" ? "daily_1615" : "in_class";
             const attendRes = await ClassHubService.pushAttendance(task.uid, {
               triggerSource,
+              deadlineTs: hardDeadlineTs,
             });
+            const up = Boolean(
+              (attendRes as any)?.upstreamUnavailable || (attendRes as any)?.code === "UPSTREAM_UNAVAILABLE"
+            );
+            recordUpstreamResult(up);
             summaryDetails.push({
               uid: task.uid,
               fullName: task.fullName,
               action: task.action,
               success: attendRes.success,
+              upstreamUnavailable: up || undefined,
               message: attendRes.message,
             });
           }
         } catch (err: any) {
+          const up = isUpstreamError(err);
+          recordUpstreamResult(up);
           summaryDetails.push({
             uid: task.uid,
             fullName: task.fullName,
             action: task.action,
             success: false,
+            upstreamUnavailable: up || undefined,
             error: err?.message || String(err),
           });
         }
       },
       {
         concurrency: 2,
-        shouldContinue: () => Date.now() - startTs < TIME_BUDGET_MS,
+        shouldContinue: () => !circuitOpen && Date.now() - startTs < START_TASK_BUDGET_MS,
       }
     );
 
-    const remainingTasks = Math.max(0, tasks.length - summaryDetails.length);
+    const attemptedCount = summaryDetails.filter(d => d.status !== "deferred_next_tick").length;
+    const deferredCount = summaryDetails.length - attemptedCount;
+    const remainingTasks = Math.max(0, tasks.length - attemptedCount);
 
     return NextResponse.json({
       success: true,
@@ -283,9 +342,12 @@ export async function GET(request: Request) {
       durationMs: Date.now() - startTs,
       eligibleTeachers,
       upToDateTeachers,
+      sessionBlockedTeachers,
       pendingTasksFound: tasks.length,
-      processedCount: summaryDetails.length,
+      processedCount: attemptedCount,
+      deferredCount,
       remainingTasks,
+      upstreamUnavailable: circuitOpen,
       deferredConflictsCount: deferredConflicts.length,
       deferredConflicts,
       details: summaryDetails,
