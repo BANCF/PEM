@@ -1,0 +1,21 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "pem-classhub-cron",
+  "main": "src/index.js",
+  "compatibility_date": "2025-12-01",
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "vars": {
+    "TARGET_URL": "https://pem-snowy.vercel.app/api/cron/classhub-auto"
+  },
+  "triggers": {
+    "crons": [
+      "*/5 0-4 * * 1-6",
+      "*/5 6-9 * * 1-6"
+    ]
+  }
+}

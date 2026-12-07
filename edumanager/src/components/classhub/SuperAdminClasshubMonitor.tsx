@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import toast from "react-hot-toast";
 import {
+  Activity,
   AlertTriangle,
   CheckCircle,
   ChevronDown,
@@ -20,8 +21,10 @@ import {
   Square,
   Terminal,
   Users,
+  Zap,
 } from "lucide-react";
 import type {
+  AdminCronStatusInfo,
   AdminOverviewSummary,
   AdminTeacherOverviewRecord,
 } from "@/lib/services/classhub/adminOverview";
@@ -65,6 +68,8 @@ export default function SuperAdminClasshubMonitor({
   const [vnTime, setVnTime] = useState<string>("");
   const [todayYmd, setTodayYmd] = useState<string>("");
   const [globalEnabled, setGlobalEnabled] = useState<boolean>(false);
+  const [cronStatus, setCronStatus] = useState<AdminCronStatusInfo | null>(null);
+  const [triggeringCron, setTriggeringCron] = useState<boolean>(false);
 
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [filterMode, setFilterMode] = useState<FilterMode>("all");
@@ -101,6 +106,7 @@ export default function SuperAdminClasshubMonitor({
           setVnTime(json.vnTime || "");
           setTodayYmd(json.todayYmd || "");
           setGlobalEnabled(Boolean(json.globalClasshubEnabled));
+          setCronStatus(json.cronStatus || null);
         } else {
           toast.error(json.message || "Không thể tải bảng giám sát toàn trường");
         }
@@ -196,6 +202,51 @@ export default function SuperAdminClasshubMonitor({
     }
     return filteredTeachers.filter((t) => !t.isSessionBlocked);
   }, [filteredTeachers, filterMode, searchQuery]);
+
+  const triggerCronNow = async () => {
+    if (!user || loading || triggeringCron || bulkRunning) return;
+    setTriggeringCron(true);
+    const toastId = toast.loading("⚡ Đang kích 1 nhịp Cron điểm danh tự động...");
+    try {
+      const idToken = await user.getIdToken();
+      const res = await fetch("/api/classhub/admin/trigger-cron", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${idToken}` },
+      });
+      const data = await res.json();
+      if (!data?.success) {
+        toast.error(data?.error || data?.message || "Kích nhịp Cron thất bại", {
+          id: toastId,
+        });
+      } else if (data?.busy) {
+        toast.success(
+          `⏳ Đang có lượt Cron khác (${data.holderSource || "cron"}) chạy.`,
+          { id: toastId }
+        );
+      } else if (data?.upstreamUnavailable) {
+        toast.error(
+          "⚠️ ClassHub (idcloud.vn) đang quá tải 502/timeout — đã tạm ngắt mạch.",
+          { id: toastId }
+        );
+      } else {
+        const processed = Number(data?.processedCount || 0);
+        const remaining = Number(data?.remainingTasks || 0);
+        toast.success(
+          processed > 0
+            ? `⚡ Nhịp Cron xong: đã xử lý ${processed} GV${
+                remaining > 0 ? `, còn ${remaining} GV chờ nhịp kế` : ""
+              }`
+            : `✅ Hàng đợi sạch (không có GV nào cần xử lý ngay)`,
+          { id: toastId }
+        );
+      }
+      await loadOverview(true);
+    } catch (e: any) {
+      toast.error(e?.message || "Lỗi kết nối khi kích Cron", { id: toastId });
+    } finally {
+      setTriggeringCron(false);
+    }
+  };
 
   const runRowScout = async (t: AdminTeacherOverviewRecord) => {
     if (!user || rowBusyUid || bulkRunning) return;
@@ -556,15 +607,116 @@ export default function SuperAdminClasshubMonitor({
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={() => loadOverview()}
-          disabled={loading || Boolean(bulkRunning)}
-          className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-white hover:bg-indigo-100 text-indigo-800 border border-indigo-200 text-xs font-bold shrink-0 transition-colors disabled:opacity-50"
-        >
-          <RefreshCw size={14} className={loading ? "animate-spin" : ""} />
-          🔄 Tải lại tổng quan
-        </button>
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={triggerCronNow}
+            disabled={loading || triggeringCron || Boolean(bulkRunning)}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold shadow-sm transition-colors disabled:opacity-50"
+          >
+            {triggeringCron ? (
+              <Loader2 size={14} className="animate-spin" />
+            ) : (
+              <Zap size={14} />
+            )}
+            ⚡ Chạy 1 nhịp Cron ngay
+          </button>
+
+          <button
+            type="button"
+            onClick={() => loadOverview()}
+            disabled={loading || triggeringCron || Boolean(bulkRunning)}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-white hover:bg-indigo-100 text-indigo-800 border border-indigo-200 text-xs font-bold transition-colors disabled:opacity-50"
+          >
+            <RefreshCw size={14} className={loading ? "animate-spin" : ""} />
+            🔄 Tải lại tổng quan
+          </button>
+        </div>
+      </div>
+
+      {/* THANH SỨC KHOẺ CRON TỰ ĐỘNG */}
+      <div
+        className={`rounded-2xl px-4 py-3 border text-xs flex flex-col lg:flex-row lg:items-center justify-between gap-2 ${
+          cronStatus?.isStale || cronStatus?.upstreamUnavailable
+            ? "bg-amber-50 border-amber-300 text-amber-950"
+            : "bg-slate-50 border-slate-200 text-slate-700"
+        }`}
+      >
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+          <span className="font-bold inline-flex items-center gap-1.5 text-slate-900">
+            <Activity
+              size={14}
+              className={
+                cronStatus?.isStale || cronStatus?.upstreamUnavailable
+                  ? "text-amber-600"
+                  : "text-emerald-600"
+              }
+            />
+            Trạng thái Cron tự động:
+          </span>
+          {cronStatus ? (
+            <>
+              <span>
+                Nhịp kiểm tra gần nhất:{" "}
+                <strong className="font-mono">{formatHmVN(cronStatus.lastHeartbeatAt)}</strong>{" "}
+                <span className="text-slate-500">
+                  ({cronStatus.lastHeartbeatSource} ·{" "}
+                  {cronStatus.lastHeartbeatResult === "work"
+                    ? "vừa xử lý"
+                    : cronStatus.lastHeartbeatResult === "up_to_date"
+                    ? "đã sạch hàng đợi"
+                    : cronStatus.lastHeartbeatResult === "idle_skip"
+                    ? "đang ngủ đông"
+                    : cronStatus.lastHeartbeatResult === "busy"
+                    ? "đang bận"
+                    : cronStatus.lastHeartbeatResult === "frozen"
+                    ? "tạm khoá"
+                    : "lỗi"}
+                  )
+                </span>
+              </span>
+              {cronStatus.lastWorkRunAt && (
+                <span>
+                  · Lượt xử lý gần nhất:{" "}
+                  <strong className="font-mono">{formatHmVN(cronStatus.lastWorkRunAt)}</strong>{" "}
+                  <span>
+                    ({cronStatus.processedCount} GV
+                    {cronStatus.remainingTasks > 0
+                      ? `, còn ${cronStatus.remainingTasks} GV`
+                      : ""}
+                    )
+                  </span>
+                </span>
+              )}
+              {cronStatus.nextDueTimeStr && (
+                <span className="px-2 py-0.5 rounded-full bg-white border border-slate-200 font-medium text-slate-700">
+                  💤 Hẹn thức dậy lúc <strong className="font-mono">{cronStatus.nextDueTimeStr}</strong>
+                </span>
+              )}
+            </>
+          ) : (
+            <span className="text-slate-600">
+              Chưa có nhật ký nhịp Cron nào — hệ thống sẽ tự ghi nhận khi nhịp Cron đầu tiên chạy hoặc nhấn{" "}
+              <strong>⚡ Chạy 1 nhịp Cron ngay</strong>.
+            </span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          {cronStatus?.isStale && (
+            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-amber-200/70 text-amber-950 font-bold">
+              <AlertTriangle size={12} />
+              {cronStatus.staleMinutes !== null
+                ? `Đã quá ${cronStatus.staleMinutes}p chưa thấy nhịp Cron trong giờ học`
+                : "Chưa có nhịp Cron trong giờ học hôm nay"}
+            </span>
+          )}
+          {cronStatus?.upstreamUnavailable && (
+            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-rose-100 text-rose-800 border border-rose-200 font-bold">
+              <AlertTriangle size={12} /> ClassHub 502/Timeout — đợi nhịp sau
+            </span>
+          )}
+        </div>
       </div>
 
       {/* 5 THẺ THỐNG KÊ KPI */}

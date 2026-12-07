@@ -38,7 +38,9 @@ const IDCLOUD_LOGIN_URL = 'https://idcloud.vn/61892/appstart/digitalismspace/jso
 const RUN_LOCK_TTL_MS = 65 * 1000; // Khoá chống chạy chồng 65s
 const MANUAL_TIME_BUDGET_MS = 38 * 1000; // Ngân sách chạy tay đủ chốt 4-6 tiết trong 1 lượt (vẫn dưới ngưỡng 60s của Vercel)
 const MANUAL_TOTAL_DEADLINE_MS = 46 * 1000; // Trần tổng thời gian chạy tay bao gồm login + quét + chốt
-const CRON_TIME_BUDGET_MS = 30 * 1000; // Ngân sách thực thi 30s cho vòng lặp Cron / nền
+const AUTO_SINGLE_TIME_BUDGET_MS = 38 * 1000; // Ngân sách đủ chốt 2-4 tiết cho 1 GV khi Auto Daemon tự kích
+const AUTO_SINGLE_TOTAL_DEADLINE_MS = 46 * 1000; // Trần tổng thời gian cho auto 1 GV (không truyền deadlineTs)
+const CRON_TIME_BUDGET_MS = 30 * 1000; // Ngân sách thực thi 30s cho vòng lặp Cron nhiều GV
 const COOKIE_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // Tái sử dụng cookie trong 6 giờ trừ khi bị hết phiên
 const CLASS_CONCURRENCY = 2; // Giảm burst song song để tránh gây 502 cho idcloud.vn
 
@@ -496,7 +498,9 @@ export class ClassHubService {
         const requestStartTs = Date.now();
         const outerDeadlineTs =
             params.deadlineTs ||
-            (mode === 'manual' ? requestStartTs + MANUAL_TOTAL_DEADLINE_MS : requestStartTs + 35 * 1000);
+            (mode === 'manual'
+                ? requestStartTs + MANUAL_TOTAL_DEADLINE_MS
+                : requestStartTs + AUTO_SINGLE_TOTAL_DEADLINE_MS);
 
         let api: ClasshubAPI | null = null;
         let lockAcquiredBySelf = false;
@@ -691,8 +695,11 @@ export class ClassHubService {
                         myClasses = myClasses.slice(0, MAX_CLASSES_PER_BATCH);
                     }
 
-                    const loopBudgetMs =
-                        mode === 'manual' && !params.deadlineTs ? MANUAL_TIME_BUDGET_MS : CRON_TIME_BUDGET_MS;
+                    const loopBudgetMs = !params.deadlineTs
+                        ? mode === 'manual'
+                            ? MANUAL_TIME_BUDGET_MS
+                            : AUTO_SINGLE_TIME_BUDGET_MS
+                        : CRON_TIME_BUDGET_MS;
                     const effectiveDeadlineTs = Math.min(Date.now() + loopBudgetMs, outerDeadlineTs);
                     api.setDeadline(effectiveDeadlineTs);
 

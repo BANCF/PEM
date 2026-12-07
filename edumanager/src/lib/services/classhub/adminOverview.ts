@@ -1,6 +1,12 @@
 import type { TeacherRole } from "./identity";
 import { formatDisplayFullNameByEmail } from "../../utils/nameNormalizer";
 import {
+  type CronHeartbeatResult,
+  type CronStatusSnapshot,
+  getVietnamDayOfWeek,
+  isWithinVietnamSchoolHours,
+} from "./cronScheduler";
+import {
   type ClasshubUserState,
   DEFAULT_CATCH_UP_DAYS,
   isSessionBlockedInState,
@@ -81,6 +87,98 @@ export interface AdminOverviewSummary {
   completedTodayCount: number;
   notScoutedTodayCount: number;
   waitingTodayCount: number;
+}
+
+export interface AdminCronStatusInfo {
+  ymd: string;
+  lastHeartbeatAt: number;
+  lastHeartbeatSource: string;
+  lastHeartbeatResult: CronHeartbeatResult;
+  lastWorkRunAt: number | null;
+  lastWorkSource: string | null;
+  lastWorkVnTime: string | null;
+  lastWorkDurationMs: number | null;
+  eligibleTeachers: number;
+  upToDateTeachers: number;
+  sessionBlockedTeachers: number;
+  processedCount: number;
+  remainingTasks: number;
+  needsScoutCount: number;
+  daily1615Settled: boolean;
+  upstreamUnavailable: boolean;
+  nextDueAt: number | null;
+  nextDueTimeStr: string | null;
+  lastError: string | null;
+  staleMinutes: number | null;
+  inSchoolHours: boolean;
+  isStale: boolean;
+}
+
+export function normalizeAdminCronStatus(
+  raw: Partial<CronStatusSnapshot> | Record<string, any> | null | undefined,
+  nowInfo: VietnamNowParts
+): AdminCronStatusInfo | null {
+  if (!raw || typeof raw !== "object") return null;
+
+  const lastHeartbeatAt = Number(raw.lastHeartbeatAt || 0);
+  const ymd = String(raw.ymd || "");
+  const staleMinutes =
+    lastHeartbeatAt > 0
+      ? Math.max(0, Math.floor((nowInfo.ts - lastHeartbeatAt) / 60000))
+      : null;
+
+  const dayOfWeek = getVietnamDayOfWeek(new Date(nowInfo.ts));
+  const inSchoolHours = isWithinVietnamSchoolHours({
+    hour: nowInfo.hour,
+    minute: nowInfo.minute,
+    dayOfWeek,
+  });
+
+  const isToday = ymd === nowInfo.ymd;
+  const isStale =
+    inSchoolHours &&
+    (!isToday ||
+      lastHeartbeatAt <= 0 ||
+      (staleMinutes !== null && staleMinutes > 15));
+
+  const validResults = new Set<CronHeartbeatResult>([
+    "work",
+    "idle_skip",
+    "busy",
+    "up_to_date",
+    "frozen",
+    "error",
+  ]);
+  const rawResult = String(raw.lastHeartbeatResult || "idle_skip") as CronHeartbeatResult;
+  const lastHeartbeatResult: CronHeartbeatResult = validResults.has(rawResult)
+    ? rawResult
+    : "idle_skip";
+
+  return {
+    ymd,
+    lastHeartbeatAt,
+    lastHeartbeatSource: String(raw.lastHeartbeatSource || "unknown"),
+    lastHeartbeatResult,
+    lastWorkRunAt: raw.lastWorkRunAt ? Number(raw.lastWorkRunAt) : null,
+    lastWorkSource: raw.lastWorkSource ? String(raw.lastWorkSource) : null,
+    lastWorkVnTime: raw.lastWorkVnTime ? String(raw.lastWorkVnTime) : null,
+    lastWorkDurationMs:
+      typeof raw.lastWorkDurationMs === "number" ? raw.lastWorkDurationMs : null,
+    eligibleTeachers: Number(raw.eligibleTeachers || 0),
+    upToDateTeachers: Number(raw.upToDateTeachers || 0),
+    sessionBlockedTeachers: Number(raw.sessionBlockedTeachers || 0),
+    processedCount: Number(raw.processedCount || 0),
+    remainingTasks: Number(raw.remainingTasks || 0),
+    needsScoutCount: Number(raw.needsScoutCount || 0),
+    daily1615Settled: Boolean(raw.daily1615Settled),
+    upstreamUnavailable: Boolean(raw.upstreamUnavailable),
+    nextDueAt: typeof raw.nextDueAt === "number" ? raw.nextDueAt : null,
+    nextDueTimeStr: raw.nextDueTimeStr ? String(raw.nextDueTimeStr) : null,
+    lastError: raw.lastError ? String(raw.lastError) : null,
+    staleMinutes,
+    inSchoolHours,
+    isStale,
+  };
 }
 
 export function getVietnamNowParts(nowDate: Date = new Date()): VietnamNowParts {

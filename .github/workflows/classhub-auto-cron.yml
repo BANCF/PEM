@@ -1,27 +1,30 @@
-name: ClassHub Auto-Attendance Cloud Cron
+name: ClassHub Auto-Attendance Backup Cron
 
 on:
   schedule:
-    # Chạy mỗi 10 phút trong khung giờ học tại Việt Nam (07:00 -> 17:50 giờ VN = 00:00 -> 10:50 UTC, Thứ 2 -> Thứ 7)
-    - cron: "*/10 0-10 * * 1-6"
-    # Đảm bảo bắn đúng mốc 16:15 chiều giờ Việt Nam (09:15 UTC)
-    - cron: "15 9 * * 1-6"
+    # Dự phòng thưa trên phút lẻ trong giờ dạy VN (07:07-11:37 & 13:07-16:37 giờ VN, Thứ 2-Thứ 7)
+    - cron: "7,37 0-4 * * 1-6"
+    - cron: "7,37 6-9 * * 1-6"
+    # Dự phòng sát mốc tổng quét cuối ngày 16:15 (16:16 VN = 09:16 UTC)
+    - cron: "16 9 * * 1-6"
   workflow_dispatch:
 
 jobs:
   trigger-auto-attendance:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 8
     steps:
-      - name: Trigger Server-Side ClassHub Auto-Attendance (Multi-Batch Support for 43+ Teachers)
+      - name: Trigger Server-Side ClassHub Auto-Attendance (Backup)
+        env:
+          FORCE_FLAG: ${{ github.event_name == 'workflow_dispatch' && '&force=1' || '' }}
         run: |
           CONSECUTIVE_HTTP_ERR=0
-          for attempt in 1 2 3 4 5 6 7 8 9 10; do
-            echo "=== Batch attempt #$attempt ==="
-            RESPONSE=$(curl -sS --max-time 65 "https://pem-snowy.vercel.app/api/cron/classhub-auto?key=pem-classhub-auto-cron" || echo '{"error":"timeout"}')
+          for attempt in 1 2 3 4 5 6; do
+            echo "=== Backup batch attempt #$attempt ==="
+            RESPONSE=$(curl -sS --max-time 65 "https://pem-snowy.vercel.app/api/cron/classhub-auto?key=pem-classhub-auto-cron&source=github&batch=$attempt$FORCE_FLAG" || echo '{"error":"timeout"}')
             echo "$RESPONSE"
             if echo "$RESPONSE" | grep -q '"upstreamUnavailable":true'; then
-              echo "⚠️ ClassHub (idcloud.vn) đang quá tải (Circuit Breaker kích hoạt), dừng sớm để đợi nhịp kế tiếp."
+              echo "⚠️ ClassHub (idcloud.vn) đang quá tải (Circuit Breaker), dừng sớm đợi nhịp kế tiếp."
               break
             fi
             if ! echo "$RESPONSE" | grep -q '"success":true'; then
@@ -31,10 +34,18 @@ jobs:
                 echo "⛔ Dừng vòng lặp sau 2 lần lỗi liên tiếp."
                 break
               fi
-              sleep 3
+              sleep 4
               continue
             fi
             CONSECUTIVE_HTTP_ERR=0
+            if echo "$RESPONSE" | grep -q '"skipped":true'; then
+              echo "💤 Hệ thống đang ngủ đông hoặc có nhịp Cron khác vừa xử lý, dừng dự phòng."
+              break
+            fi
+            if echo "$RESPONSE" | grep -q '"busy":true'; then
+              echo "🔒 Có nhịp Cron khác đang giữ khoá chạy, dừng dự phòng."
+              break
+            fi
             if echo "$RESPONSE" | grep -q '"remainingTasks":0'; then
               echo "✅ All eligible teachers are up to date!"
               break
@@ -43,5 +54,5 @@ jobs:
               echo "✅ All eligible teachers are up to date!"
               break
             fi
-            sleep 3
+            sleep 4
           done

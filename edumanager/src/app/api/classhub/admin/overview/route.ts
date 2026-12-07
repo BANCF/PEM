@@ -5,6 +5,7 @@ import {
   type AdminTeacherOverviewRecord,
   buildTeacherOverviewRecord,
   getVietnamNowParts,
+  normalizeAdminCronStatus,
   sortOverviewRecords,
   summarizeTeacherOverview,
 } from "@/lib/services/classhub/adminOverview";
@@ -32,8 +33,9 @@ export async function GET(request: Request) {
       );
     }
 
-    const [sysDoc, usersSnap] = await Promise.all([
+    const [sysDoc, cronStatusDoc, usersSnap] = await Promise.all([
       adminDb.collection("system_settings").doc("general").get(),
+      adminDb.collection("system_settings").doc("classhub_cron_status").get(),
       adminDb.collection("users").get(),
     ]);
 
@@ -41,6 +43,10 @@ export async function GET(request: Request) {
     const globalClasshubEnabled = Boolean(sysData.features?.classhubAttendance);
     const systemFrozen = Boolean(sysData.systemFrozen);
     const nowInfo = getVietnamNowParts();
+    const cronStatus = normalizeAdminCronStatus(
+      cronStatusDoc.exists ? cronStatusDoc.data() : null,
+      nowInfo
+    );
 
     const records: AdminTeacherOverviewRecord[] = [];
     usersSnap.forEach((doc: any) => {
@@ -57,6 +63,7 @@ export async function GET(request: Request) {
       todayYmd: nowInfo.ymd,
       globalClasshubEnabled,
       systemFrozen,
+      cronStatus,
       summary,
       teachers,
     });

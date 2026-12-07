@@ -598,6 +598,13 @@ export default function ClassHubAutoDaemon({
           requestBody.targetClasses = scoutReadyClasses
             .map((c: any) => c.raw_classItem)
             .filter(Boolean);
+        } else if (triggerSource === "in_class") {
+          const hasPastUncompleted = schedule.uncompletedTodayOrPast.some(
+            (it: any) => it?.date && String(it.date).slice(0, 10) < nowInfo.ymd
+          );
+          if (!hasPastUncompleted) {
+            requestBody.catchUpDays = 1;
+          }
         }
 
         const runRes = await fetch("/api/classhub/sync/attendance", {
