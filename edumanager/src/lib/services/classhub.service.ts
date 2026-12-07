@@ -38,7 +38,7 @@ const IDCLOUD_LOGIN_URL = 'https://idcloud.vn/61892/appstart/digitalismspace/jso
 const RUN_LOCK_TTL_MS = 65 * 1000; // Khoá chống chạy chồng 65s
 const MANUAL_TIME_BUDGET_MS = 38 * 1000; // Ngân sách chạy tay đủ chốt 4-6 tiết trong 1 lượt (vẫn dưới ngưỡng 60s của Vercel)
 const MANUAL_TOTAL_DEADLINE_MS = 46 * 1000; // Trần tổng thời gian chạy tay bao gồm login + quét + chốt
-const CRON_TIME_BUDGET_MS = 22 * 1000; // Ngân sách thực thi 22s cho vòng lặp Cron / nền
+const CRON_TIME_BUDGET_MS = 30 * 1000; // Ngân sách thực thi 30s cho vòng lặp Cron / nền
 const COOKIE_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // Tái sử dụng cookie trong 6 giờ trừ khi bị hết phiên
 const CLASS_CONCURRENCY = 2; // Giảm burst song song để tránh gây 502 cho idcloud.vn
 

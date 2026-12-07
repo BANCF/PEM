@@ -6,7 +6,7 @@ import { selectNonConflictingCronBatch, type CronTaskDueItem } from "@/lib/servi
 import { isSessionBlockedInState, pruneState, runPool } from "@/lib/services/classhub/state";
 
 export const maxDuration = 60;
-const HARD_DEADLINE_MS = 44 * 1000;
+const HARD_DEADLINE_MS = 50 * 1000;
 const START_TASK_BUDGET_MS = 22 * 1000;
 
 function getVietnamNow() {

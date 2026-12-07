@@ -1241,6 +1241,7 @@ export class ClasshubAPI {
                 }
                 try {
                     inspectAndRead(await this.rpcCall(vEndpoint, { id: String(masterKey) }));
+                    if (records.length > 0 && Boolean(classUpdateTime)) break;
                 } catch (err: any) {
                     if (isSessionExpiredError(err)) throw err;
                     if (isTimeBudgetError(err)) {
@@ -1398,6 +1399,13 @@ export class ClasshubAPI {
             return res;
         };
 
+        const initialDateYmd =
+            extractClassDateYmd(currentEntity) || String(currentEntity.class_schedule_date || '').slice(0, 10);
+        let isCatchUp =
+            classItem?.isCatchUp !== undefined
+                ? Boolean(classItem.isCatchUp)
+                : Boolean(initialDateYmd && initialDateYmd < ymdVN());
+
         try {
             clog(`⚡ Đang xử lý điểm danh tiết [${classHourCode || masterKey}]${options.dryRun ? ' (CHẾ ĐỘ CHẠY THỬ DRY-RUN)' : ''}...`);
 
@@ -1511,7 +1519,7 @@ export class ClasshubAPI {
 
             const classDateYmd =
                 extractClassDateYmd(currentEntity) || String(currentEntity.class_schedule_date || '').slice(0, 10);
-            const isCatchUp = Boolean(classDateYmd && classDateYmd < ymdVN());
+            isCatchUp = Boolean(classDateYmd && classDateYmd < ymdVN());
             const isDailySweep = options.triggerSource === 'daily_1615' || isPastDailySweepVN();
 
             const deferLockDecision = shouldAssistantDeferSheetLock({
