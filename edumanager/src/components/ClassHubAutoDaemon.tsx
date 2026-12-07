@@ -390,7 +390,16 @@ export function handleDaemonAttendanceNotification(params: {
     };
   }
 
-  if (runData?.upstreamUnavailable || runData?.code === "UPSTREAM_UNAVAILABLE") {
+  const isBudgetStop = Boolean(
+    runData?.stoppedByBudget ||
+      runData?.summary?.stoppedByBudget ||
+      runData?.code === "TIME_BUDGET_EXCEEDED"
+  );
+
+  if (
+    !isBudgetStop &&
+    (runData?.upstreamUnavailable || runData?.code === "UPSTREAM_UNAVAILABLE")
+  ) {
     return {
       cooldownMs: DAEMON_COOLDOWN_ERROR_MS,
       cooldownReason: "upstream_unavailable",
@@ -400,8 +409,28 @@ export function handleDaemonAttendanceNotification(params: {
 
   const successCount = Number(runData?.summary?.successCount ?? 0);
   const errorCount = Number(
-    runData?.summary?.errorCount ?? (runData?.success === false ? 1 : 0)
+    runData?.summary?.errorCount ?? (runData?.success === false && !isBudgetStop ? 1 : 0)
   );
+  if (isBudgetStop && errorCount === 0) {
+    if (
+      successCount > 0 &&
+      triggerSource === "in_class" &&
+      !meta.notifiedInClass.includes(batchSig)
+    ) {
+      meta.notifiedInClass = [...meta.notifiedInClass, batchSig].slice(-30);
+      writeDaemonMeta(uid, meta, storage);
+      toastSink.success(
+        `🏫 Đã tự động điểm danh đến tiết (${successCount} tiết)`,
+        { id: "classhub-auto-inclass", duration: 5000 }
+      );
+    }
+    return {
+      cooldownMs: DAEMON_COOLDOWN_BUSY_MS,
+      cooldownReason: "time_budget",
+      meta,
+    };
+  }
+
   const hasError = !runData?.success || errorCount > 0;
   const cooldownMs = hasError ? DAEMON_COOLDOWN_ERROR_MS : DAEMON_COOLDOWN_SUCCESS_MS;
   const cooldownReason = hasError ? "attendance_error" : "attendance_success";

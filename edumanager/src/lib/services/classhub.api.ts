@@ -54,6 +54,7 @@ import {
     createEmptyState,
     describeClassify,
     markClassCompletedInState,
+    markClassDeferredTodayInState,
     MAX_FAILS_PER_DAY,
     pruneState,
     recordClassFailureInState,
@@ -65,6 +66,7 @@ import {
     ClasshubUpstreamError,
     DEFAULT_REQUEST_TIMEOUT_MS,
     isSessionExpiredError,
+    isTimeBudgetError,
     isTransientHttpStatus,
     isTransientNetworkError,
     isUpstreamError,
@@ -105,6 +107,8 @@ export interface SubmitAttendanceResult {
     error?: string;
     code?: string;
     isTransient?: boolean;
+    isTimeBudget?: boolean;
+    deferredLock?: boolean;
     durationMs?: number;
     plan?: {
         role: TeacherRole;
@@ -250,6 +254,14 @@ export class ClasshubAPI {
 
                         return { data: text, status: res.status, responseUrl };
                     } catch (e: any) {
+                        if (isTimeBudgetError(e)) {
+                            return {
+                                error: e.message,
+                                status: e.response?.status,
+                                isTransient: false,
+                                code: 'TIME_BUDGET_EXCEEDED'
+                            };
+                        }
                         if (isTransientNetworkError(e) || e instanceof ClasshubUpstreamError) {
                             return {
                                 error: e.message,
@@ -271,10 +283,11 @@ export class ClasshubAPI {
                 }
             );
         } catch (err: any) {
+            const isBudget = isTimeBudgetError(err);
             return {
                 error: err?.message || 'Lỗi kết nối',
-                isTransient: isUpstreamError(err) || err instanceof ClasshubUpstreamError,
-                code: err?.code || 'UPSTREAM_UNAVAILABLE'
+                isTransient: !isBudget && (isUpstreamError(err) || err instanceof ClasshubUpstreamError),
+                code: isBudget ? 'TIME_BUDGET_EXCEEDED' : (err?.code || 'UPSTREAM_UNAVAILABLE')
             };
         }
     }
@@ -341,6 +354,15 @@ export class ClasshubAPI {
                             return { html: text, isRawHtml: true };
                         }
                     } catch (err: any) {
+                        if (isTimeBudgetError(err)) {
+                            return {
+                                status: 'error',
+                                type: 'error',
+                                code: 'TIME_BUDGET_EXCEEDED',
+                                isTransient: false,
+                                error: err.message
+                            };
+                        }
                         if (isTransientNetworkError(err) || err instanceof ClasshubUpstreamError) {
                             return {
                                 status: 'error',
@@ -363,11 +385,12 @@ export class ClasshubAPI {
                 }
             );
         } catch (err: any) {
+            const isBudget = isTimeBudgetError(err);
             return {
                 status: 'error',
                 type: 'error',
-                code: err?.code || 'UPSTREAM_UNAVAILABLE',
-                isTransient: isUpstreamError(err) || err instanceof ClasshubUpstreamError,
+                code: isBudget ? 'TIME_BUDGET_EXCEEDED' : (err?.code || 'UPSTREAM_UNAVAILABLE'),
+                isTransient: !isBudget && (isUpstreamError(err) || err instanceof ClasshubUpstreamError),
                 error: err?.message || 'Lỗi RPC'
             };
         }
@@ -424,10 +447,11 @@ export class ClasshubAPI {
 
         this.log('🔍 Đang xác định danh tính Giáo viên (ID + Họ tên) từ Ohke.worker...');
         let lastTransientError = '';
+        let hitTimeBudget = false;
 
         for (let attempt = 0; attempt < maxAttempts; attempt++) {
             if (this.deadlineTs && Date.now() + 1500 >= this.deadlineTs) {
-                lastTransientError = lastTransientError || 'Hết ngân sách thời gian xử lý';
+                hitTimeBudget = true;
                 break;
             }
             try {
@@ -438,10 +462,13 @@ export class ClasshubAPI {
                     return { success: false, code: 'SESSION_EXPIRED', error: errMsg };
                 }
 
-                if (res.isTransient || res.code === 'UPSTREAM_UNAVAILABLE' || res.code === 'TIME_BUDGET_EXCEEDED') {
+                if (isTimeBudgetError(res)) {
+                    hitTimeBudget = true;
+                    this.log(`⏱️ Chạm ngân sách thời gian khi lấy danh tính GV (${res.error || 'TIME_BUDGET_EXCEEDED'}).`);
+                    break;
+                } else if (res.isTransient || res.code === 'UPSTREAM_UNAVAILABLE') {
                     lastTransientError = res.error || (res.status ? `HTTP ${res.status}` : 'UPSTREAM_UNAVAILABLE');
                     this.log(`⚠️ Lần thử ${attempt + 1}/${maxAttempts} máy chủ ClassHub tạm lỗi: ${lastTransientError}`);
-                    if (res.code === 'TIME_BUDGET_EXCEEDED') break;
                 } else if (res.data) {
                     const found = readWorkerFromHtml(res.data);
                     if (found && (found.id || found.name)) {
@@ -454,6 +481,10 @@ export class ClasshubAPI {
                     }
                 }
             } catch (e: any) {
+                if (isTimeBudgetError(e)) {
+                    hitTimeBudget = true;
+                    break;
+                }
                 if (isUpstreamError(e)) {
                     lastTransientError = e.message;
                 }
@@ -462,10 +493,20 @@ export class ClasshubAPI {
 
             if (attempt < maxAttempts - 1) {
                 if (this.deadlineTs && Date.now() + 2000 >= this.deadlineTs) {
+                    hitTimeBudget = true;
                     break;
                 }
                 await delay(800);
             }
+        }
+
+        if (hitTimeBudget && !lastTransientError) {
+            return {
+                success: false,
+                code: 'TIME_BUDGET_EXCEEDED',
+                isTransient: false,
+                error: 'Hết ngân sách thời gian xử lý'
+            };
         }
 
         if (lastTransientError) {
@@ -488,6 +529,13 @@ export class ClasshubAPI {
         if (!res.success || (!identity.id && !identity.name)) {
             if (res.code === 'SESSION_EXPIRED') {
                 throw new ClasshubSessionError(res.error || 'Phiên đăng nhập ClassHub đã hết hạn (SESSION_EXPIRED).');
+            }
+            if (res.code === 'TIME_BUDGET_EXCEEDED') {
+                throw new ClasshubUpstreamError(
+                    res.error || 'Hết ngân sách thời gian xử lý',
+                    undefined,
+                    'TIME_BUDGET_EXCEEDED'
+                );
             }
             if (res.isTransient || res.code === 'UPSTREAM_UNAVAILABLE') {
                 throw new ClasshubUpstreamError(
@@ -838,7 +886,7 @@ export class ClasshubAPI {
 
                     const res = await this.rpcCall(targetEndpoint, payload, extraHeaders);
                     if (res?.code === 'SESSION_EXPIRED') throw sessionExpired();
-                    if (res?.code === 'UPSTREAM_UNAVAILABLE' || res?.isTransient) {
+                    if (res?.code === 'UPSTREAM_UNAVAILABLE' || res?.code === 'TIME_BUDGET_EXCEEDED' || res?.isTransient) {
                         throw new ClasshubUpstreamError(
                             `API ${apiUrl} tạm lỗi ${res.error} (Tab ${fieldSubformId}, trang ${page}).`,
                             res.httpStatus,
@@ -874,7 +922,7 @@ export class ClasshubAPI {
                             'ohke-list-search': '1'
                         });
                         if (fbRes?.code === 'SESSION_EXPIRED') throw sessionExpired();
-                        if (fbRes?.code === 'UPSTREAM_UNAVAILABLE' || fbRes?.isTransient) {
+                        if (fbRes?.code === 'UPSTREAM_UNAVAILABLE' || fbRes?.code === 'TIME_BUDGET_EXCEEDED' || fbRes?.isTransient) {
                             throw new ClasshubUpstreamError(
                                 `API ${apiUrl} tạm lỗi ${fbRes.error} (Tab ${fieldSubformId}, trang ${page}).`,
                                 fbRes.httpStatus,
@@ -1091,10 +1139,17 @@ export class ClasshubAPI {
         masterKey: string | number,
         sourceApi?: string,
         onRetry?: (attempt: number) => void
-    ): Promise<{ records: any[]; classUpdateTime: string; upstreamFailed: boolean; upstreamError?: string }> {
+    ): Promise<{
+        records: any[];
+        classUpdateTime: string;
+        timeBudgetExceeded?: boolean;
+        upstreamFailed: boolean;
+        upstreamError?: string;
+    }> {
         let records: any[] = [];
         let classUpdateTime = '';
         let sawUpstreamError = false;
+        let sawTimeBudget = false;
         let lastUpstreamError = '';
         let sawNonErrorResponse = false;
 
@@ -1129,6 +1184,10 @@ export class ClasshubAPI {
             if (res?.code === 'SESSION_EXPIRED') {
                 throw new ClasshubSessionError(res.error || 'Phiên đăng nhập đã hết hạn');
             }
+            if (isTimeBudgetError(res)) {
+                sawTimeBudget = true;
+                return;
+            }
             if (res?.isTransient || res?.code === 'UPSTREAM_UNAVAILABLE') {
                 sawUpstreamError = true;
                 lastUpstreamError = res.error || res.code || 'UPSTREAM_UNAVAILABLE';
@@ -1160,8 +1219,7 @@ export class ClasshubAPI {
         const MAX_HUNT_RETRIES = 2;
         for (let attempt = 0; attempt <= MAX_HUNT_RETRIES; attempt++) {
             if (this.deadlineTs && Date.now() >= this.deadlineTs) {
-                sawUpstreamError = true;
-                lastUpstreamError = lastUpstreamError || 'TIME_BUDGET_EXCEEDED';
+                sawTimeBudget = true;
                 break;
             }
             records = [];
@@ -1169,26 +1227,35 @@ export class ClasshubAPI {
                 inspectAndRead(await this.rpcCall(TEACHER_LIST_DOMAIN + 'Model', fetchPayload));
             } catch (err: any) {
                 if (isSessionExpiredError(err)) throw err;
-                if (isUpstreamError(err)) {
+                if (isTimeBudgetError(err)) {
+                    sawTimeBudget = true;
+                } else if (isUpstreamError(err)) {
                     sawUpstreamError = true;
                     lastUpstreamError = err?.message || 'UPSTREAM_UNAVAILABLE';
                 }
             }
             for (const vEndpoint of viewerEndpoints) {
-                if (this.deadlineTs && Date.now() >= this.deadlineTs) break;
+                if (sawTimeBudget || (this.deadlineTs && Date.now() >= this.deadlineTs)) {
+                    sawTimeBudget = true;
+                    break;
+                }
                 try {
                     inspectAndRead(await this.rpcCall(vEndpoint, { id: String(masterKey) }));
                 } catch (err: any) {
                     if (isSessionExpiredError(err)) throw err;
-                    if (isUpstreamError(err)) {
+                    if (isTimeBudgetError(err)) {
+                        sawTimeBudget = true;
+                        break;
+                    } else if (isUpstreamError(err)) {
                         sawUpstreamError = true;
                         lastUpstreamError = err?.message || 'UPSTREAM_UNAVAILABLE';
                     }
                 }
             }
-            if (records.length > 0) break;
+            if (records.length > 0 || sawTimeBudget) break;
             if (attempt < MAX_HUNT_RETRIES) {
                 if (this.deadlineTs && Date.now() + 1500 >= this.deadlineTs) {
+                    sawTimeBudget = true;
                     break;
                 }
                 if (onRetry) onRetry(attempt + 1);
@@ -1199,7 +1266,8 @@ export class ClasshubAPI {
         return {
             records,
             classUpdateTime,
-            upstreamFailed: records.length === 0 && sawUpstreamError && !sawNonErrorResponse,
+            timeBudgetExceeded: sawTimeBudget && records.length === 0,
+            upstreamFailed: records.length === 0 && !sawTimeBudget && sawUpstreamError && !sawNonErrorResponse,
             upstreamError: lastUpstreamError || undefined
         };
     }
@@ -1305,10 +1373,23 @@ export class ClasshubAPI {
         }
 
         let sawUpstreamError = false;
+        let sawTimeBudgetError = false;
         let lastUpstreamError = '';
+        const noteError = (err: any) => {
+            if (isTimeBudgetError(err)) {
+                sawTimeBudgetError = true;
+            } else if (isUpstreamError(err)) {
+                sawUpstreamError = true;
+                lastUpstreamError = err?.message || 'UPSTREAM_UNAVAILABLE';
+            }
+        };
         const trackRpc = (res: any) => {
             if (res?.code === 'SESSION_EXPIRED') {
                 throw new ClasshubSessionError(res.error || 'Phiên đăng nhập đã hết hạn');
+            }
+            if (isTimeBudgetError(res)) {
+                sawTimeBudgetError = true;
+                return res;
             }
             if (res?.isTransient || res?.code === 'UPSTREAM_UNAVAILABLE') {
                 sawUpstreamError = true;
@@ -1324,6 +1405,21 @@ export class ClasshubAPI {
             const hunt = await this.huntTeacherRecords(masterKey, classItem?.sourceApi, n =>
                 clog(`🔄 [COLD SESSION RETRY] Chưa bắt được bản ghi GV nào. Chờ 800ms rồi thử lại (lần ${n})...`)
             );
+            if (hunt.timeBudgetExceeded) {
+                clog(`⏱️ Chạm ngân sách thời gian khi đọc danh sách GV — dừng tiết này để chạy tiếp ở lượt sau.`);
+                return {
+                    success: false,
+                    status: 'failed',
+                    class: masterKey,
+                    label,
+                    role: myRole,
+                    isCatchUp,
+                    isTimeBudget: true,
+                    code: 'TIME_BUDGET_EXCEEDED',
+                    error: 'Hết ngân sách thời gian xử lý',
+                    durationMs: Date.now() - startTime
+                };
+            }
             if (hunt.upstreamFailed) {
                 const upErr = hunt.upstreamError || '502/timeout';
                 clog(`⚠️ Máy chủ ClassHub tạm lỗi khi đọc danh sách GV (${upErr}). Dừng tiết này để tránh chốt thiếu tick.`);
@@ -1358,10 +1454,7 @@ export class ClasshubAPI {
                 teacherSheetEnv = parseViewerJson(teacherSheetHtml, 'env')[0] || null;
             } catch (err: any) {
                 if (isSessionExpiredError(err)) throw err;
-                if (isUpstreamError(err)) {
-                    sawUpstreamError = true;
-                    lastUpstreamError = err?.message || 'UPSTREAM_UNAVAILABLE';
-                }
+                noteError(err);
             }
 
             if (teacherSheetData) {
@@ -1439,6 +1532,7 @@ export class ClasshubAPI {
             ) {
                 if (deferLockDecision.defer) {
                     clog(`⏳ Bạn đã tick sẵn và đang nhường GV chính chốt Sổ GV trong tiết. Bỏ qua.`);
+                    markClassDeferredTodayInState(this.state, masterKey);
                 } else {
                     clog(`✅ Lớp đã hoàn tất điểm danh. Lướt qua an toàn!`);
                     markClassCompletedInState(this.state, masterKey);
@@ -1452,6 +1546,7 @@ export class ClasshubAPI {
                     label,
                     role: myRole,
                     isCatchUp,
+                    deferredLock: Boolean(deferLockDecision.defer),
                     reason: deferLockDecision.defer
                         ? deferLockDecision.reason
                         : 'Đã hoàn tất điểm danh từ trước',
@@ -1565,15 +1660,15 @@ export class ClasshubAPI {
                 };
 
                 let resUnlock = trackRpc(await this.rpcCall(TEACHER_SHEET_DOMAIN + 'jsonPostTransition', unlockPayload));
-                if (!transitionReached(resUnlock, unlockPayload.end_state)) {
+                if (!sawTimeBudgetError && !transitionReached(resUnlock, unlockPayload.end_state)) {
                     resUnlock = trackRpc(await this.rpcCall(exactTransitionEndpoint, unlockPayload));
                 }
-                if (!transitionReached(resUnlock, unlockPayload.end_state)) {
+                if (!sawTimeBudgetError && !transitionReached(resUnlock, unlockPayload.end_state)) {
                     resUnlock = trackRpc(await this.rpcCall(TEACHER_LIST_DOMAIN + 'jsonPostTransition', unlockPayload));
                 }
 
                 let unlockVerified = transitionReached(resUnlock, unlockPayload.end_state);
-                if (!unlockVerified) {
+                if (!unlockVerified && !sawTimeBudgetError) {
                     try {
                         const afterUnlockRes = trackRpc(await this.rpcSheetViewer(TEACHER_SHEET_DOMAIN, masterKey));
                         const afterData =
@@ -1596,10 +1691,7 @@ export class ClasshubAPI {
                         }
                     } catch (err: any) {
                         if (isSessionExpiredError(err)) throw err;
-                        if (isUpstreamError(err)) {
-                            sawUpstreamError = true;
-                            lastUpstreamError = err?.message || 'UPSTREAM_UNAVAILABLE';
-                        }
+                        noteError(err);
                     }
                 }
 
@@ -1619,7 +1711,9 @@ export class ClasshubAPI {
 
                     // Đọc lại bản ghi GV lấy update_time mới (chống lỗi ERR_ACS_STATE_CHANGED)
                     const fresh = await this.huntTeacherRecords(masterKey, classItem?.sourceApi);
-                    if (fresh.upstreamFailed) {
+                    if (fresh.timeBudgetExceeded) {
+                        sawTimeBudgetError = true;
+                    } else if (fresh.upstreamFailed) {
                         sawUpstreamError = true;
                         lastUpstreamError = fresh.upstreamError || 'UPSTREAM_UNAVAILABLE';
                     }
@@ -1653,10 +1747,7 @@ export class ClasshubAPI {
                         if (!freshSheetData && resTeacherSheet?.data) freshSheetData = resTeacherSheet.data;
                     } catch (err: any) {
                         if (isSessionExpiredError(err)) throw err;
-                        if (isUpstreamError(err)) {
-                            sawUpstreamError = true;
-                            lastUpstreamError = err?.message || 'UPSTREAM_UNAVAILABLE';
-                        }
+                        noteError(err);
                     }
 
                     if (freshSheetData) {
@@ -1743,10 +1834,7 @@ export class ClasshubAPI {
                         }
                     } catch (e2: any) {
                         if (isSessionExpiredError(e2)) throw e2;
-                        if (isUpstreamError(e2)) {
-                            sawUpstreamError = true;
-                            lastUpstreamError = e2?.message || 'UPSTREAM_UNAVAILABLE';
-                        }
+                        noteError(e2);
                         clog(`  ├─ ❌ Lỗi khi Chốt sổ GV: ${e2.message}`);
                     }
                 }
@@ -1803,10 +1891,7 @@ export class ClasshubAPI {
                                 sessionExpiredInTick = true;
                                 throw err;
                             }
-                            if (isUpstreamError(err)) {
-                                sawUpstreamError = true;
-                                lastUpstreamError = err?.message || 'UPSTREAM_UNAVAILABLE';
-                            }
+                            noteError(err);
                             tickFailed = true;
                         }
                     }
@@ -1814,7 +1899,15 @@ export class ClasshubAPI {
             } finally {
                 if (didUnlockMaster && !sessionExpiredInTick) {
                     clog(`⏳ [Bước 2] Khoá lại Sổ Giáo viên (ACCEPTED) sau khi mở khoá...`);
-                    teacherLockOk = await lockTeacherSheetWithVerify();
+                    const prevDeadline = this.deadlineTs;
+                    if (prevDeadline) {
+                        this.deadlineTs = Math.max(prevDeadline, Date.now() + 6000);
+                    }
+                    try {
+                        teacherLockOk = await lockTeacherSheetWithVerify();
+                    } finally {
+                        this.deadlineTs = prevDeadline;
+                    }
                 }
             }
 
@@ -1853,17 +1946,16 @@ export class ClasshubAPI {
                 if (isLessonZero) checkModes.shift();
 
                 for (const checkMode of checkModes) {
+                    if (sawTimeBudgetError) break;
                     clog(`🔄 Đang thử chốt Học sinh theo: [${checkMode.name}]...`);
 
                     try {
                         trackRpc(await this.rpcCall(checkMode.endpoint, { id: String(masterKey) }));
                     } catch (err: any) {
                         if (isSessionExpiredError(err)) throw err;
-                        if (isUpstreamError(err)) {
-                            sawUpstreamError = true;
-                            lastUpstreamError = err?.message || 'UPSTREAM_UNAVAILABLE';
-                        }
+                        noteError(err);
                     }
+                    if (sawTimeBudgetError) break;
 
                     const realEnv: any = {
                         id: String(masterKey),
@@ -1895,11 +1987,9 @@ export class ClasshubAPI {
                         }
                     } catch (err: any) {
                         if (isSessionExpiredError(err)) throw err;
-                        if (isUpstreamError(err)) {
-                            sawUpstreamError = true;
-                            lastUpstreamError = err?.message || 'UPSTREAM_UNAVAILABLE';
-                        }
+                        noteError(err);
                     }
+                    if (sawTimeBudgetError) break;
 
                     const payloadApi4 = {
                         id: parseInt(masterKey, 10) || masterKey,
@@ -1916,7 +2006,7 @@ export class ClasshubAPI {
 
                     try {
                         let res4 = trackRpc(await this.rpcCall(STUDENT_SHEET_DOMAIN + 'jsonPostTransition', payloadApi4));
-                        if (!transitionReached(res4, payloadApi4.end_state) && classItem?.sourceApi) {
+                        if (!sawTimeBudgetError && !transitionReached(res4, payloadApi4.end_state) && classItem?.sourceApi) {
                             res4 = trackRpc(
                                 await this.rpcCall(
                                     classItem.sourceApi.replace('_Model', '_jsonPostTransition'),
@@ -1928,6 +2018,9 @@ export class ClasshubAPI {
                             if (transitionReached(res4, payloadApi4.end_state)) {
                                 isTrulySuccess = true;
                                 clog(`✔️ [API Check] Điểm danh [${checkMode.name}] chốt sổ thành công!`);
+                                break;
+                            } else if (isTimeBudgetError(res4)) {
+                                sawTimeBudgetError = true;
                                 break;
                             } else if (res4.type === 'success') {
                                 clog(
@@ -1948,16 +2041,13 @@ export class ClasshubAPI {
                         }
                     } catch (err: any) {
                         if (isSessionExpiredError(err)) throw err;
-                        if (isUpstreamError(err)) {
-                            sawUpstreamError = true;
-                            lastUpstreamError = err?.message || 'UPSTREAM_UNAVAILABLE';
-                        }
+                        noteError(err);
                     }
                 }
             }
 
             // Kiểm tra chéo bằng API chuẩn rpcSheetViewer(x35FD2_): đọc lại sổ HS
-            if (!isTrulySuccess && !isCoTeacher) {
+            if (!isTrulySuccess && !isCoTeacher && !sawTimeBudgetError) {
                 clog(`⚠️ Các API Tier không xác nhận thành công. Chờ 0.6s kiểm tra chéo...`);
                 await delay(600);
                 try {
@@ -1981,10 +2071,7 @@ export class ClasshubAPI {
                     }
                 } catch (err: any) {
                     if (isSessionExpiredError(err)) throw err;
-                    if (isUpstreamError(err)) {
-                        sawUpstreamError = true;
-                        lastUpstreamError = err?.message || 'UPSTREAM_UNAVAILABLE';
-                    }
+                    noteError(err);
                 }
             }
 
@@ -2006,7 +2093,9 @@ export class ClasshubAPI {
 
             // ---- 7. KẾT THÚC / BẮN LẠI ----
             if (isTrulySuccess) {
-                if (!deferLockDecision.defer) {
+                if (deferLockDecision.defer) {
+                    markClassDeferredTodayInState(this.state, masterKey);
+                } else {
                     markClassCompletedInState(this.state, masterKey);
                 }
                 const durationMs = Date.now() - startTime;
@@ -2022,11 +2111,17 @@ export class ClasshubAPI {
                     label,
                     role: myRole,
                     isCatchUp,
+                    deferredLock: Boolean(deferLockDecision.defer),
                     durationMs
                 };
             }
 
-            if (!isRetry && !isHardClosedBySchool && !(this.deadlineTs && Date.now() + 4000 >= this.deadlineTs)) {
+            if (
+                !isRetry &&
+                !isHardClosedBySchool &&
+                !sawTimeBudgetError &&
+                !(this.deadlineTs && Date.now() + 4000 >= this.deadlineTs)
+            ) {
                 const retryDelayMs = 1200 + Math.floor(Math.random() * 1200);
                 clog(`🔄 [TỰ ĐỘNG BẮN LẠI] Lần 1 thất bại. Đang thử bắn lại lần 2 sau ${(retryDelayMs / 1000).toFixed(1)}s...`);
                 await delay(retryDelayMs);
@@ -2040,6 +2135,23 @@ export class ClasshubAPI {
             }
 
             if (!isHardClosedBySchool) {
+                if (sawTimeBudgetError) {
+                    clog(
+                        `⏱️ Tiết [${classHourCode || masterKey}] tạm dừng do chạm ngân sách thời gian lượt này — sẽ tiếp tục ở lượt sau (không trừ giới hạn lỗi/ngày).`
+                    );
+                    return {
+                        success: false,
+                        status: 'failed',
+                        class: masterKey,
+                        label,
+                        role: myRole,
+                        isCatchUp,
+                        isTimeBudget: true,
+                        code: 'TIME_BUDGET_EXCEEDED',
+                        error: 'Chạm giới hạn thời gian xử lý lượt này',
+                        durationMs: Date.now() - startTime
+                    };
+                }
                 if (sawUpstreamError || isUpstreamError(failureReason)) {
                     const upMsg = lastUpstreamError || failureReason || '502/timeout';
                     clog(
@@ -2079,6 +2191,21 @@ export class ClasshubAPI {
         } catch (err: any) {
             if (isSessionExpiredError(err)) {
                 throw err;
+            }
+            if (sawTimeBudgetError || isTimeBudgetError(err)) {
+                clog(`⏱️ Tiết [${classHourCode || masterKey}] chạm giới hạn thời gian xử lý — sẽ tiếp tục ở lượt sau.`);
+                return {
+                    success: false,
+                    status: 'failed',
+                    class: masterKey,
+                    label,
+                    role: myRole,
+                    isCatchUp,
+                    isTimeBudget: true,
+                    code: 'TIME_BUDGET_EXCEEDED',
+                    error: 'Chạm giới hạn thời gian xử lý lượt này',
+                    durationMs: Date.now() - startTime
+                };
             }
             if (sawUpstreamError || isUpstreamError(err)) {
                 const upMsg = lastUpstreamError || err?.message || '502/timeout';

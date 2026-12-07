@@ -150,7 +150,11 @@ export async function GET(request: Request) {
             isMultiTeacher: Boolean(it.isMultiTeacher),
           })),
         });
-      } else if (hasScoutedToday && dueItems.length > 0) {
+      } else if (
+        hasScoutedToday &&
+        dueItems.length > 0 &&
+        (isPast1615 ? Boolean(state.dailyCronEnabled) : Boolean(state.inClassAutoEnabled))
+      ) {
         tasks.push({
           uid: doc.id,
           fullName: data.fullName || data.email || doc.id,
@@ -272,7 +276,8 @@ export async function GET(request: Request) {
                 sessionCookie: (scoutRes as any).sessionCookie,
               });
               const up = Boolean(
-                (attendRes as any)?.upstreamUnavailable || (attendRes as any)?.code === "UPSTREAM_UNAVAILABLE"
+                ((attendRes as any)?.upstreamUnavailable || (attendRes as any)?.code === "UPSTREAM_UNAVAILABLE") &&
+                  (attendRes as any)?.code !== "TIME_BUDGET_EXCEEDED"
               );
               recordUpstreamResult(up);
               summaryDetails.push({
@@ -301,7 +306,8 @@ export async function GET(request: Request) {
               deadlineTs: hardDeadlineTs,
             });
             const up = Boolean(
-              (attendRes as any)?.upstreamUnavailable || (attendRes as any)?.code === "UPSTREAM_UNAVAILABLE"
+              ((attendRes as any)?.upstreamUnavailable || (attendRes as any)?.code === "UPSTREAM_UNAVAILABLE") &&
+                (attendRes as any)?.code !== "TIME_BUDGET_EXCEEDED"
             );
             recordUpstreamResult(up);
             summaryDetails.push({

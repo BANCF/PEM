@@ -9,6 +9,7 @@ import { useRouter } from "next/navigation";
 import toast from "react-hot-toast";
 import { Lock, Mail, Loader2 } from "lucide-react";
 import { logAuditAction } from "@/lib/firebase/audit";
+import { formatDisplayFullNameByEmail } from "@/lib/utils/nameNormalizer";
 
 const ALLOWED_DOMAIN = "@pas.edu.vn"; // Thay đổi domain trường của bạn ở đây nếu cần
 
@@ -83,7 +84,12 @@ export default function LoginPage() {
         setDepartments(depsData);
         if (depsData.length > 0) setSelectedDepartment(depsData[0]);
         
-        setFullName(user.displayName || "");
+        setFullName(
+          formatDisplayFullNameByEmail(
+            user.displayName || "",
+            user.email || ""
+          )
+        );
         setIsNewUser(true);
         setLoading(false);
         return; // Dừng lại ở đây, chờ user chọn tổ bộ môn
@@ -111,7 +117,14 @@ export default function LoginPage() {
       const userRef = doc(db, "users", pendingUser.uid);
       await setDoc(userRef, {
         email: pendingUser.email,
-        fullName: fullName.trim() || pendingUser.displayName || "Giáo viên",
+        fullName: (
+          fullName.trim() ||
+          formatDisplayFullNameByEmail(
+            pendingUser.displayName || "",
+            pendingUser.email || ""
+          ) ||
+          "Giáo viên"
+        ).normalize("NFC"),
         role: "TEACHER",
         department: selectedDepartment,
         createdAt: new Date().toISOString(),

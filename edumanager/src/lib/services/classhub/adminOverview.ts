@@ -1,4 +1,5 @@
 import type { TeacherRole } from "./identity";
+import { formatDisplayFullNameByEmail } from "../../utils/nameNormalizer";
 import {
   type ClasshubUserState,
   DEFAULT_CATCH_UP_DAYS,
@@ -74,6 +75,8 @@ export interface AdminOverviewSummary {
   sessionErrorCount: number;
   withDueCount: number;
   withCatchUpCount: number;
+  withPendingCount: number;
+  needsAttentionCount: number;
   withBlockedFailsCount: number;
   completedTodayCount: number;
   notScoutedTodayCount: number;
@@ -220,10 +223,16 @@ export function buildTeacherOverviewRecord(
       ? "waiting"
       : "done";
 
+  const email = String(userData.email || "");
+  const rawFullName = String(userData.fullName || email || uid);
+  const fullName = email
+    ? formatDisplayFullNameByEmail(rawFullName, email)
+    : rawFullName;
+
   return {
     uid,
-    fullName: String(userData.fullName || userData.email || uid),
-    email: String(userData.email || ""),
+    fullName,
+    email,
     department: String(userData.department || ""),
     role: String(userData.role || "TEACHER"),
     canUseAutoAttendance: Boolean(userData.canUseAutoAttendance),
@@ -262,6 +271,8 @@ export function summarizeTeacherOverview(
   let sessionErrorCount = 0;
   let withDueCount = 0;
   let withCatchUpCount = 0;
+  let withPendingCount = 0;
+  let needsAttentionCount = 0;
   let withBlockedFailsCount = 0;
   let completedTodayCount = 0;
   let notScoutedTodayCount = 0;
@@ -275,6 +286,8 @@ export function summarizeTeacherOverview(
     }
     if (r.todayDue > 0) withDueCount++;
     if (r.catchUpPending > 0) withCatchUpCount++;
+    if (r.todayDue > 0 || r.catchUpPending > 0) withPendingCount++;
+    if (r.healthStatus === "needs_attention") needsAttentionCount++;
     if (r.blockedFailsCount > 0) withBlockedFailsCount++;
     if (r.healthStatus === "done") completedTodayCount++;
     else if (r.healthStatus === "not_scouted") notScoutedTodayCount++;
@@ -287,6 +300,8 @@ export function summarizeTeacherOverview(
     sessionErrorCount,
     withDueCount,
     withCatchUpCount,
+    withPendingCount,
+    needsAttentionCount,
     withBlockedFailsCount,
     completedTodayCount,
     notScoutedTodayCount,

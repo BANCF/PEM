@@ -39,6 +39,7 @@ type FilterMode = "all" | "needs_action" | "not_scouted" | "error" | "done";
 
 interface RowActionOutcome {
   success: boolean;
+  status?: "success" | "partial" | "error";
   message: string;
   logs?: string[];
   at: number;
@@ -79,6 +80,7 @@ export default function SuperAdminClasshubMonitor({
     total: number;
     currentName: string;
     succeeded: number;
+    partial?: number;
     failed: number;
   } | null>(null);
   const abortBulkRef = useRef<boolean>(false);
@@ -116,6 +118,40 @@ export default function SuperAdminClasshubMonitor({
     loadOverview();
   }, [loadOverview]);
 
+  const filterCounts = useMemo(() => {
+    let needs_action = 0;
+    let not_scouted = 0;
+    let error = 0;
+    let done = 0;
+    for (const t of teachers) {
+      if (
+        t.healthStatus === "needs_attention" ||
+        t.todayDue > 0 ||
+        t.catchUpPending > 0
+      ) {
+        needs_action++;
+      }
+      if (!t.hasScoutedToday) not_scouted++;
+      if (
+        t.isSessionBlocked ||
+        t.classhubStatus === "ERROR" ||
+        t.blockedFailsCount > 0
+      ) {
+        error++;
+      }
+      if (t.healthStatus === "done" || t.healthStatus === "waiting") {
+        done++;
+      }
+    }
+    return {
+      all: teachers.length,
+      needs_action,
+      not_scouted,
+      error,
+      done,
+    };
+  }, [teachers]);
+
   const filteredTeachers = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return teachers.filter((t) => {
@@ -147,6 +183,20 @@ export default function SuperAdminClasshubMonitor({
     });
   }, [teachers, searchQuery, filterMode]);
 
+  const bulkAttendCandidates = useMemo(() => {
+    if (filterMode === "all" && searchQuery.trim() === "") {
+      return filteredTeachers.filter(
+        (t) =>
+          !t.isSessionBlocked &&
+          (t.todayDue > 0 ||
+            t.catchUpPending > 0 ||
+            t.blockedFailsCount > 0 ||
+            !t.hasScoutedToday)
+      );
+    }
+    return filteredTeachers.filter((t) => !t.isSessionBlocked);
+  }, [filteredTeachers, filterMode, searchQuery]);
+
   const runRowScout = async (t: AdminTeacherOverviewRecord) => {
     if (!user || rowBusyUid || bulkRunning) return;
     setRowBusyUid(t.uid);
@@ -170,7 +220,13 @@ export default function SuperAdminClasshubMonitor({
         : data?.message || "Quét lịch thất bại";
       setRowOutcomes((prev) => ({
         ...prev,
-        [t.uid]: { success: ok, message: msg, logs: data?.logs, at: Date.now() },
+        [t.uid]: {
+          success: ok,
+          status: ok ? "success" : "error",
+          message: msg,
+          logs: data?.logs,
+          at: Date.now(),
+        },
       }));
       if (ok) toast.success(msg, { id: toastId });
       else toast.error(msg, { id: toastId });
@@ -201,17 +257,27 @@ export default function SuperAdminClasshubMonitor({
         body: JSON.stringify({
           targetUid: t.uid,
           dryRun,
+          ignoreBlock: !dryRun && t.blockedFailsCount > 0,
           catchUpDays,
           triggerSource: "manual",
         }),
       });
       const data = await res.json();
       const ok = Boolean(data?.success);
+      const isPartial = Boolean(
+        (data?.stoppedByBudget || data?.summary?.stoppedByBudget) && !data?.upstreamUnavailable
+      );
       const msg =
         data?.message || (ok ? "Hoàn tất xử lý" : "Có tiết chưa chốt được");
       setRowOutcomes((prev) => ({
         ...prev,
-        [t.uid]: { success: ok, message: msg, logs: data?.logs, at: Date.now() },
+        [t.uid]: {
+          success: ok,
+          status: isPartial ? "partial" : ok ? "success" : "error",
+          message: msg,
+          logs: data?.logs,
+          at: Date.now(),
+        },
       }));
       if (ok) toast.success(`${t.fullName}: ${msg}`, { id: toastId, duration: 5000 });
       else toast.error(`${t.fullName}: ${msg}`, { id: toastId, duration: 6000 });
@@ -225,9 +291,16 @@ export default function SuperAdminClasshubMonitor({
 
   const runBulkAction = async (mode: "attend" | "scout") => {
     if (!user || bulkRunning || rowBusyUid) return;
-    const candidates = filteredTeachers.filter((t) => !t.isSessionBlocked);
+    const candidates =
+      mode === "attend"
+        ? bulkAttendCandidates
+        : filteredTeachers.filter((t) => !t.isSessionBlocked);
     if (candidates.length === 0) {
-      toast.error("Không có giáo viên hợp lệ (không bị hết phiên) trong danh sách đang lọc.");
+      toast.error(
+        mode === "attend"
+          ? "Không có giáo viên nào cần điểm danh bù (hoặc tất cả đang hết phiên)."
+          : "Không có giáo viên hợp lệ (không bị hết phiên) trong danh sách đang lọc."
+      );
       return;
     }
 
@@ -237,7 +310,7 @@ export default function SuperAdminClasshubMonitor({
         : `QUÉT LẠI LỊCH (${catchUpDays} ngày)`;
     if (
       !window.confirm(
-        `Bạn có chắc muốn chạy ${actionLabel} tuần tự cho ${candidates.length} giáo viên đang lọc?`
+        `Bạn có chắc muốn chạy ${actionLabel} tuần tự cho ${candidates.length} giáo viên?`
       )
     ) {
       return;
@@ -246,7 +319,9 @@ export default function SuperAdminClasshubMonitor({
     abortBulkRef.current = false;
     setBulkRunning(mode);
     let succeeded = 0;
+    let partial = 0;
     let failed = 0;
+    let consecutiveUpstreamErrors = 0;
 
     try {
       const idToken = await user.getIdToken();
@@ -261,36 +336,95 @@ export default function SuperAdminClasshubMonitor({
           total: candidates.length,
           currentName: t.fullName,
           succeeded,
+          partial,
           failed,
         });
 
         try {
-          const res =
-            mode === "attend"
-              ? await fetch("/api/classhub/sync/attendance", {
-                  method: "POST",
-                  headers: {
-                    Authorization: `Bearer ${idToken}`,
-                    "Content-Type": "application/json",
-                  },
-                  body: JSON.stringify({
-                    targetUid: t.uid,
-                    catchUpDays,
-                    triggerSource: "manual",
-                  }),
-                })
-              : await fetch(
-                  `/api/classhub/sync/classes?targetUid=${encodeURIComponent(
-                    t.uid
-                  )}&catchUpDays=${catchUpDays}&triggerSource=manual`,
-                  {
-                    headers: { Authorization: `Bearer ${idToken}` },
-                  }
-                );
-          const data = await res.json();
+          const callAttend = async () => {
+            const res = await fetch("/api/classhub/sync/attendance", {
+              method: "POST",
+              headers: {
+                Authorization: `Bearer ${idToken}`,
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify({
+                targetUid: t.uid,
+                ignoreBlock: t.blockedFailsCount > 0,
+                catchUpDays,
+                triggerSource: "manual",
+              }),
+            });
+            return res.json();
+          };
+
+          const callScout = async () => {
+            const res = await fetch(
+              `/api/classhub/sync/classes?targetUid=${encodeURIComponent(
+                t.uid
+              )}&catchUpDays=${catchUpDays}&triggerSource=manual`,
+              {
+                headers: { Authorization: `Bearer ${idToken}` },
+              }
+            );
+            return res.json();
+          };
+
+          let data = mode === "attend" ? await callAttend() : await callScout();
+          let isRealUpstream = Boolean(
+            (data?.upstreamUnavailable || data?.code === "UPSTREAM_UNAVAILABLE") &&
+              data?.code !== "TIME_BUDGET_EXCEEDED"
+          );
+          let isPartial = Boolean(
+            mode === "attend" &&
+              (data?.stoppedByBudget || data?.summary?.stoppedByBudget) &&
+              !isRealUpstream
+          );
+          let combinedLogs: string[] = Array.isArray(data?.logs) ? [...data.logs] : [];
+          const pass1Success = Number(data?.summary?.successCount || 0);
+
+          if (
+            mode === "attend" &&
+            isPartial &&
+            pass1Success > 0 &&
+            !abortBulkRef.current
+          ) {
+            const data2 = await callAttend();
+            const isRealUpstream2 = Boolean(
+              (data2?.upstreamUnavailable || data2?.code === "UPSTREAM_UNAVAILABLE") &&
+                data2?.code !== "TIME_BUDGET_EXCEEDED"
+            );
+            isRealUpstream = isRealUpstream2;
+            isPartial = Boolean(
+              (data2?.stoppedByBudget || data2?.summary?.stoppedByBudget) &&
+                !isRealUpstream2
+            );
+            if (Array.isArray(data2?.logs)) {
+              combinedLogs = [...combinedLogs, "--- Lượt tiếp theo ---", ...data2.logs];
+            }
+            const pass2Success = Number(data2?.summary?.successCount || 0);
+            data = {
+              ...data2,
+              message: `Lượt 1 chốt ${pass1Success} tiết · Lượt 2${
+                pass2Success > 0 ? ` chốt thêm ${pass2Success} tiết` : ""
+              }: ${data2?.message || "Hoàn tất"}`,
+            };
+          }
+
           const ok = Boolean(data?.success);
-          if (ok) succeeded++;
-          else failed++;
+          if (isRealUpstream) {
+            consecutiveUpstreamErrors++;
+          } else {
+            consecutiveUpstreamErrors = 0;
+          }
+
+          if (ok && isPartial) {
+            partial++;
+          } else if (ok) {
+            succeeded++;
+          } else {
+            failed++;
+          }
 
           const msg = ok
             ? mode === "scout"
@@ -300,22 +434,30 @@ export default function SuperAdminClasshubMonitor({
 
           setRowOutcomes((prev) => ({
             ...prev,
-            [t.uid]: { success: ok, message: msg, logs: data?.logs, at: Date.now() },
+            [t.uid]: {
+              success: ok,
+              status: ok ? (isPartial ? "partial" : "success") : "error",
+              message: msg,
+              logs: combinedLogs,
+              at: Date.now(),
+            },
           }));
 
-          if (data?.upstreamUnavailable || data?.code === "UPSTREAM_UNAVAILABLE") {
+          if (consecutiveUpstreamErrors >= 2) {
             toast.error(
-              "ClassHub (idcloud.vn) đang quá tải 502/timeout — tự động dừng hàng loạt để tránh nghẽn!",
+              "ClassHub (idcloud.vn) đang quá tải 502/timeout liên tiếp 2 giáo viên — tự động dừng hàng loạt để tránh nghẽn!",
               { duration: 6000 }
             );
             break;
           }
         } catch (err: any) {
           failed++;
+          consecutiveUpstreamErrors = 0;
           setRowOutcomes((prev) => ({
             ...prev,
             [t.uid]: {
               success: false,
+              status: "error",
               message: err?.message || "Lỗi kết nối",
               at: Date.now(),
             },
@@ -324,7 +466,9 @@ export default function SuperAdminClasshubMonitor({
       }
 
       toast.success(
-        `Hoàn tất ${mode === "attend" ? "điểm danh bù" : "quét lịch"}: Thành công ${succeeded}/${candidates.length}, Lỗi ${failed}`
+        `Hoàn tất ${mode === "attend" ? "điểm danh bù" : "quét lịch"}: Thành công ${succeeded}/${candidates.length}${
+          partial > 0 ? `, Xong một phần ${partial}` : ""
+        }, Lỗi ${failed}`
       );
       await loadOverview(true);
     } finally {
@@ -439,7 +583,9 @@ export default function SuperAdminClasshubMonitor({
           <div className="bg-white p-4 rounded-xl border border-slate-200">
             <div className="text-xs text-slate-500 font-medium">Cần điểm danh / Tiết bù</div>
             <div className="text-2xl font-bold text-amber-600 mt-1">
-              {summary.withDueCount + summary.withCatchUpCount}
+              {summary.withPendingCount ??
+                summary.needsAttentionCount ??
+                summary.withDueCount + summary.withCatchUpCount}
             </div>
             <div className="text-[11px] text-amber-700 font-medium mt-0.5">
               {summary.withDueCount} đến lượt · {summary.withCatchUpCount} có tiết bù
@@ -500,7 +646,7 @@ export default function SuperAdminClasshubMonitor({
               <Filter size={14} className="text-slate-400 mr-0.5" />
               {(
                 [
-                  { id: "all", label: `Tất cả (${teachers.length})` },
+                  { id: "all", label: "Tất cả" },
                   { id: "needs_action", label: "Cần điểm danh / Bù" },
                   { id: "not_scouted", label: "Chưa quét hôm nay" },
                   { id: "error", label: "Lỗi phiên / Lỗi ≥3" },
@@ -517,7 +663,7 @@ export default function SuperAdminClasshubMonitor({
                       : "bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100"
                   }`}
                 >
-                  {pill.label}
+                  {`${pill.label} (${filterCounts[pill.id]})`}
                 </button>
               ))}
             </div>
@@ -555,7 +701,7 @@ export default function SuperAdminClasshubMonitor({
               className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-sm transition-colors disabled:opacity-50"
             >
               <Sparkles size={14} />
-              🚀 Điểm danh bù danh sách ({filteredTeachers.filter((t) => !t.isSessionBlocked).length})
+              🚀 Điểm danh bù danh sách ({bulkAttendCandidates.length})
             </button>
           </div>
         </div>
@@ -571,7 +717,14 @@ export default function SuperAdminClasshubMonitor({
                   {bulkProgress.current}/{bulkProgress.total}
                 </strong>
                 : <strong>{bulkProgress.currentName}</strong> (Xong:{" "}
-                <span className="text-emerald-700 font-bold">{bulkProgress.succeeded}</span>, Lỗi:{" "}
+                <span className="text-emerald-700 font-bold">{bulkProgress.succeeded}</span>
+                {Number(bulkProgress.partial || 0) > 0 && (
+                  <>
+                    , Một phần:{" "}
+                    <span className="text-amber-700 font-bold">{bulkProgress.partial}</span>
+                  </>
+                )}
+                , Lỗi:{" "}
                 <span className="text-rose-700 font-bold">{bulkProgress.failed}</span>)
               </span>
             </div>
@@ -715,7 +868,9 @@ export default function SuperAdminClasshubMonitor({
                           {outcome && (
                             <div
                               className={`text-[11px] px-2.5 py-1 rounded-lg border ${
-                                outcome.success
+                                outcome.status === "partial"
+                                  ? "bg-amber-50 text-amber-800 border-amber-200"
+                                  : outcome.success
                                   ? "bg-emerald-50 text-emerald-800 border-emerald-200"
                                   : "bg-rose-50 text-rose-800 border-rose-200"
                               }`}

@@ -44,6 +44,7 @@ export interface UpcomingClassItem {
 export interface ClasshubUserState {
     completed: Record<string, number>;
     failures: Record<string, { day: string; count: number }>;
+    deferredLocks?: Record<string, string>;
     lastRunDate?: string;
     runLockUntil?: number;
     sessionBlockedUntil?: number;
@@ -100,6 +101,7 @@ export interface ClassifyResult {
 export const createEmptyState = (): ClasshubUserState => ({
     completed: {},
     failures: {},
+    deferredLocks: {},
     sessionBlockedUntil: 0,
     sessionErrorMessage: '',
     dailyCronEnabled: true,
@@ -115,6 +117,7 @@ export const pruneState = (raw?: Partial<ClasshubUserState> | null): ClasshubUse
     const today = ymdVN();
     const completed: Record<string, number> = {};
     const failures: Record<string, { day: string; count: number }> = {};
+    const deferredLocks: Record<string, string> = {};
 
     if (raw?.completed && typeof raw.completed === 'object') {
         for (const [key, val] of Object.entries(raw.completed)) {
@@ -133,6 +136,14 @@ export const pruneState = (raw?: Partial<ClasshubUserState> | null): ClasshubUse
         }
     }
 
+    if (raw?.deferredLocks && typeof raw.deferredLocks === 'object') {
+        for (const [key, val] of Object.entries(raw.deferredLocks)) {
+            if (val === today && !completed[key]) {
+                deferredLocks[key] = today;
+            }
+        }
+    }
+
     const rawCatchUp = Number(raw?.catchUpDays);
     const catchUpDays =
         Number.isFinite(rawCatchUp) && rawCatchUp >= 1 && rawCatchUp <= 365
@@ -145,6 +156,7 @@ export const pruneState = (raw?: Partial<ClasshubUserState> | null): ClasshubUse
     const cleaned: ClasshubUserState = {
         completed,
         failures,
+        deferredLocks,
         lastRunDate: raw?.lastRunDate || '',
         runLockUntil: raw?.runLockUntil || 0,
         sessionBlockedUntil: hasActiveSessionBlock ? sessionBlockedUntil : 0,
@@ -176,13 +188,24 @@ export const markClassCompletedInState = (state: ClasshubUserState, masterKey: s
     const key = String(masterKey);
     state.completed[key] = Date.now();
     delete state.failures[key];
+    if (state.deferredLocks) delete state.deferredLocks[key];
 };
 
 export const unmarkClassCompletedInState = (state: ClasshubUserState, masterKey: string): void => {
     const key = String(masterKey);
     delete state.completed[key];
     delete state.failures[key];
+    if (state.deferredLocks) delete state.deferredLocks[key];
 };
+
+export const markClassDeferredTodayInState = (state: ClasshubUserState, masterKey: string): void => {
+    const key = String(masterKey);
+    (state.deferredLocks ||= {})[key] = ymdVN();
+    delete state.failures[key];
+};
+
+export const isClassDeferredTodayInState = (state: ClasshubUserState, masterKey: string): boolean =>
+    state.deferredLocks?.[String(masterKey)] === ymdVN();
 
 export const recordClassFailureInState = (state: ClasshubUserState, masterKey: string): number => {
     const key = String(masterKey);
@@ -271,11 +294,13 @@ export const classifyClasses = (
 
         const hasCoTeachers = Array.isArray(entity.co_teachers) && entity.co_teachers.length > 0;
         const me = findMeInCoTeachers(entity.co_teachers, identity);
+        const isDeferredToday = isClassDeferredTodayInState(state, masterKey);
 
         // Mình đã tick cá nhân chưa? Ưu tiên trường `your_attendance_recorded` do API danh sách trả sẵn.
         let isMyTickPending: boolean;
         if (hasPersonalStatus) isMyTickPending = isPersonalRecordPending(personalRecordedStatus);
         else if (me) isMyTickPending = !isDoneStatus(me.status);
+        else if (isDeferredToday && role === 'assistant') isMyTickPending = false;
         else if (hasCoTeachers) isMyTickPending = isTeacherPending;
         else isMyTickPending = isTeacherPending || (role !== 'assistant' && isStudentPending);
 
@@ -283,8 +308,7 @@ export const classifyClasses = (
         const assistantWaitingForMain =
             role === 'assistant' &&
             isMultiTeacher &&
-            hasPersonalStatus &&
-            !isMyTickPending &&
+            (isDeferredToday || ((hasPersonalStatus || Boolean(me)) && !isMyTickPending)) &&
             isTeacherPending &&
             !isCatchUp &&
             !options.isDailySweep;

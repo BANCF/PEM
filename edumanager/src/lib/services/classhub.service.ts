@@ -17,6 +17,7 @@ import {
     extractSetCookieHeader,
     fetchWithTimeout,
     isSessionExpiredError,
+    isTimeBudgetError,
     isTransientHttpStatus,
     isTransientNetworkError,
     isUpstreamError,
@@ -35,12 +36,15 @@ import { extractClassDateYmd, getClassUnlockInfo, ymdVN } from './classhub/time'
 
 const IDCLOUD_LOGIN_URL = 'https://idcloud.vn/61892/appstart/digitalismspace/jsonPostSignIn';
 const RUN_LOCK_TTL_MS = 65 * 1000; // Khoá chống chạy chồng 65s
-const TIME_BUDGET_MS = 22 * 1000;  // Ngân sách thực thi 22s cho vòng lặp điểm danh (luôn dưới ngưỡng 60s của Vercel)
+const MANUAL_TIME_BUDGET_MS = 38 * 1000; // Ngân sách chạy tay đủ chốt 4-6 tiết trong 1 lượt (vẫn dưới ngưỡng 60s của Vercel)
+const MANUAL_TOTAL_DEADLINE_MS = 46 * 1000; // Trần tổng thời gian chạy tay bao gồm login + quét + chốt
+const CRON_TIME_BUDGET_MS = 22 * 1000; // Ngân sách thực thi 22s cho vòng lặp Cron / nền
 const COOKIE_CACHE_TTL_MS = 6 * 60 * 60 * 1000; // Tái sử dụng cookie trong 6 giờ trừ khi bị hết phiên
 const CLASS_CONCURRENCY = 2; // Giảm burst song song để tránh gây 502 cho idcloud.vn
 
 export interface PushAttendanceParams {
     forceSync?: boolean;
+    ignoreBlock?: boolean;
     catchUpDays?: number;
     targetClasses?: any[];
     targetKeys?: string[];
@@ -338,13 +342,16 @@ export class ClassHubService {
         options?: { triggerSource?: 'manual' | 'in_class' | 'daily_1615' | 'cron'; deadlineTs?: number }
     ) {
         return this.executeWithSession(uid, { deadlineTs: options?.deadlineTs }, async (cookie, state) => {
-            if (catchUpDaysOverride && Number.isFinite(catchUpDaysOverride) && catchUpDaysOverride >= 1 && catchUpDaysOverride <= 365) {
-                state.catchUpDays = catchUpDaysOverride;
-            }
             const triggerSource = options?.triggerSource || 'manual';
             const mode = triggerSource === 'manual' ? 'manual' : 'auto';
             const isDailySweep = triggerSource === 'daily_1615' || isPastDailySweepVN();
-            const configuredDays = state.catchUpDays || DEFAULT_CATCH_UP_DAYS;
+            const configuredDays =
+                catchUpDaysOverride &&
+                Number.isFinite(catchUpDaysOverride) &&
+                catchUpDaysOverride >= 1 &&
+                catchUpDaysOverride <= 365
+                    ? catchUpDaysOverride
+                    : state.catchUpDays || DEFAULT_CATCH_UP_DAYS;
             const daysBack =
                 mode === 'auto'
                     ? Math.min(configuredDays, AUTO_CRON_LOOKBACK_DAYS)
@@ -383,7 +390,7 @@ export class ClassHubService {
                 const autoUnlock = item.autoUnlockInfo || item.unlockInfo;
                 const unlockTs = autoUnlock.unlockTimestamp;
                 if (!Number.isFinite(unlockTs)) continue;
-                const triggerTimeMs = Math.ceil(Math.max(unlockTs, now) / 60000) * 60000;
+                const triggerTimeMs = unlockTs <= now ? unlockTs : Math.ceil(unlockTs / 60000) * 60000;
                 const entity = item.entity || {};
                 upcomingItems.push({
                     key: item.id,
@@ -486,18 +493,18 @@ export class ClassHubService {
         const triggerSource = params.triggerSource || 'manual';
         const mode = triggerSource === 'manual' ? 'manual' : 'auto';
         const isDailySweep = triggerSource === 'daily_1615' || isPastDailySweepVN();
+        const requestStartTs = Date.now();
+        const outerDeadlineTs =
+            params.deadlineTs ||
+            (mode === 'manual' ? requestStartTs + MANUAL_TOTAL_DEADLINE_MS : requestStartTs + 35 * 1000);
 
         let api: ClasshubAPI | null = null;
         let lockAcquiredBySelf = false;
         try {
             return await this.executeWithSession(
                 uid,
-                { deadlineTs: params.deadlineTs, sessionCookie: params.sessionCookie },
+                { deadlineTs: outerDeadlineTs, sessionCookie: params.sessionCookie },
                 async (cookie, state) => {
-                    if (params.catchUpDays && Number.isFinite(params.catchUpDays)) {
-                        state.catchUpDays = Number(params.catchUpDays);
-                    }
-
                     // Khoá chống chạy chồng (tương tự isGhostRunning của background.js 3.8.11)
                     if (!dryRun && !lockAcquiredBySelf && state.runLockUntil && Date.now() < state.runLockUntil) {
                         const remainSec = Math.ceil((state.runLockUntil - Date.now()) / 1000);
@@ -522,7 +529,7 @@ export class ClassHubService {
                     }
 
                     api = new ClasshubAPI('61892', '', cookie, (msg: string) => console.log(msg), state);
-                    api.setDeadline(params.deadlineTs);
+                    api.setDeadline(outerDeadlineTs);
                     const identity = await api.requireIdentity();
 
                     let myClasses: any[] = [];
@@ -578,7 +585,7 @@ export class ClassHubService {
                         });
                         const classified = api.classifyAllClasses(allClasses, 5, {
                             minDateYmd: catchUpMinYmd(daysBack),
-                            ignoreBlock: forceSync || requestedKeys.size > 0,
+                            ignoreBlock: forceSync || Boolean(params.ignoreBlock) || requestedKeys.size > 0,
                             ignoreCompletedCache: forceSync || requestedKeys.size > 0,
                             mode,
                             isDailySweep,
@@ -598,7 +605,10 @@ export class ClassHubService {
                                         label: item.label || getClassLabel(item.entity || {}),
                                         className: decodeOhkeText(item.entity?.student_class_name || item.entity?.class_name || 'Lớp học'),
                                         date: autoUnlock?.dateYmd || String(item.entity?.class_schedule_date || '').slice(0, 10),
-                                        triggerTs: Math.ceil(Math.max(autoUnlock.unlockTimestamp, now) / 60000) * 60000,
+                                        triggerTs:
+                                            autoUnlock.unlockTimestamp <= now
+                                                ? autoUnlock.unlockTimestamp
+                                                : Math.ceil(autoUnlock.unlockTimestamp / 60000) * 60000,
                                         unlockTime: autoUnlock?.timeString || '',
                                         role: item.role,
                                         isCatchUp: Boolean(item.isCatchUp),
@@ -681,15 +691,17 @@ export class ClassHubService {
                         myClasses = myClasses.slice(0, MAX_CLASSES_PER_BATCH);
                     }
 
-                    const effectiveDeadlineTs = params.deadlineTs
-                        ? Math.min(Date.now() + TIME_BUDGET_MS, params.deadlineTs)
-                        : Date.now() + TIME_BUDGET_MS;
+                    const loopBudgetMs =
+                        mode === 'manual' && !params.deadlineTs ? MANUAL_TIME_BUDGET_MS : CRON_TIME_BUDGET_MS;
+                    const effectiveDeadlineTs = Math.min(Date.now() + loopBudgetMs, outerDeadlineTs);
                     api.setDeadline(effectiveDeadlineTs);
 
                     const details: SubmitAttendanceResult[] = [];
                     let successCount = 0;
                     let skippedCount = 0;
                     let postponedCount = 0;
+                    let deferredLockCount = 0;
+                    let budgetStoppedCount = 0;
                     let errorCount = 0;
                     let upstreamErrorCount = 0;
                     let upstreamUnavailable = false;
@@ -720,6 +732,22 @@ export class ClassHubService {
                                     : masterKey => releaseClassLock(adminDb, masterKey, uid)
                             });
                             details.push(res);
+
+                            if (res.deferredLock === true) {
+                                deferredLockCount++;
+                                if (!dryRun && Array.isArray(api!.state.upcomingClasses?.items)) {
+                                    const sweep1615Ts = new Date(`${ymdVN()}T16:15:00+07:00`).getTime();
+                                    const upcomingMatch = api!.state.upcomingClasses!.items.find(
+                                        it => String(it.key) === String(res.class)
+                                    );
+                                    if (upcomingMatch) {
+                                        upcomingMatch.triggerTs = sweep1615Ts;
+                                        upcomingMatch.unlockTime = '16:15';
+                                        upcomingMatch.autoUnlockTime = '16:15';
+                                    }
+                                }
+                            }
+
                             if (res.status === 'success' || res.status === 'dry_run') {
                                 successCount++;
                             } else if (res.status === 'postponed') {
@@ -727,6 +755,9 @@ export class ClassHubService {
                                 skippedCount++;
                             } else if (res.status === 'skipped' || res.status === 'done') {
                                 skippedCount++;
+                            } else if (res.isTimeBudget || isTimeBudgetError(res)) {
+                                budgetStoppedCount++;
+                                stoppedByBudget = true;
                             } else {
                                 errorCount++;
                                 if (res.isTransient || res.code === 'UPSTREAM_UNAVAILABLE') {
@@ -763,6 +794,11 @@ export class ClassHubService {
                         stoppedByBudget = true;
                     }
 
+                    const remainingCount = Math.max(
+                        0,
+                        totalReadyCount - (successCount + skippedCount + errorCount)
+                    );
+
                     // Đóng dấu hoàn thành trong ngày nếu đã sau 16:15 giờ VN, không có tiết lỗi, không tạm ngưng và ClassHub không 502
                     if (!dryRun && !upstreamUnavailable && upstreamErrorCount === 0 && errorCount === 0 && postponedCount === 0 && !stoppedByBudget) {
                         if (isPastDailySweepVN()) {
@@ -775,14 +811,22 @@ export class ClassHubService {
                         api.state.runLockUntil = 0;
                         api.state.lastBatchRun = {
                             at: Date.now(),
-                            result: upstreamUnavailable ? 'upstream_unavailable' : postponedCount > 0 ? 'postponed' : 'opened',
+                            result: upstreamUnavailable
+                                ? 'upstream_unavailable'
+                                : stoppedByBudget && successCount === 0 && skippedCount === 0
+                                ? 'budget_stopped'
+                                : postponedCount > 0
+                                ? 'postponed'
+                                : 'opened',
                             message: upstreamUnavailable
                                 ? `ClassHub tạm quá tải (502/timeout), đã hoàn thành ${successCount}/${myClasses.length} tiết`
+                                : stoppedByBudget
+                                ? `Chốt thành công ${successCount}/${myClasses.length} tiết (chạm giới hạn thời gian — còn ${remainingCount} tiết)`
                                 : `Chốt thành công ${successCount}/${myClasses.length} tiết${
                                       postponedCount > 0 ? ` (hoãn ${postponedCount} tiết tránh xung đột)` : ''
-                                  }`,
+                                  }${deferredLockCount > 0 ? ` (${deferredLockCount} tiết GV phụ chờ 16:15)` : ''}`,
                             done: successCount,
-                            locked: postponedCount + Math.max(0, totalReadyCount - details.length),
+                            locked: postponedCount + remainingCount,
                             errors: errorCount
                         };
                         api.state.recentLogs = [...(api.state.recentLogs || []), ...(api.logBuffer || [])].slice(-30);
@@ -793,26 +837,39 @@ export class ClassHubService {
                     const budgetNote = upstreamUnavailable
                         ? ' (Đã tạm ngưng do máy chủ ClassHub đang 502/quá tải, sẽ tự chạy lại ở nhịp sau)'
                         : stoppedByBudget
-                            ? ' (Đã tạm dừng do chạm ngưỡng thời gian, hãy bấm chạy tiếp cho các tiết còn lại)'
+                            ? ` (Đã tạm dừng do chạm ngưỡng thời gian, còn ${remainingCount} tiết sẽ xử lý tiếp)`
                             : '';
 
+                    const isOverallSuccess =
+                        errorCount === 0 &&
+                        !upstreamUnavailable &&
+                        !(stoppedByBudget && successCount === 0 && skippedCount === 0);
+
                     return {
-                        success: errorCount === 0 && !upstreamUnavailable,
+                        success: isOverallSuccess,
                         dryRun,
+                        stoppedByBudget,
                         upstreamUnavailable,
                         upstreamErrorCount,
-                        code: upstreamUnavailable ? 'UPSTREAM_UNAVAILABLE' : undefined,
+                        code: upstreamUnavailable
+                            ? 'UPSTREAM_UNAVAILABLE'
+                            : stoppedByBudget && successCount === 0 && skippedCount === 0
+                            ? 'TIME_BUDGET_EXCEEDED'
+                            : undefined,
                         teacher: identity,
                         state: pruneState(api.state),
                         message: `${modePrefix}Hoàn tất xử lý ${details.length}/${myClasses.length} tiết. Thành công: ${successCount}, Đã xong/Bỏ qua: ${skippedCount}${
                             postponedCount > 0 ? ` (Hoãn tránh đụng độ: ${postponedCount})` : ''
-                        }, Lỗi: ${errorCount}${budgetNote}`,
+                        }${deferredLockCount > 0 ? ` (Chờ 16:15 khoá sổ GV: ${deferredLockCount})` : ''}, Lỗi: ${errorCount}${budgetNote}`,
                         summary: {
                             total: myClasses.length,
                             processed: details.length,
                             successCount,
                             skippedCount,
                             postponedCount,
+                            deferredLockCount,
+                            budgetStoppedCount,
+                            remainingCount,
                             errorCount,
                             upstreamErrorCount,
                             upstreamUnavailable,
@@ -833,6 +890,16 @@ export class ClassHubService {
                     ...((api as ClasshubAPI).logBuffer || [])
                 ].slice(-30);
                 await this.saveUserState(uid, (api as ClasshubAPI).state);
+            }
+            if (isTimeBudgetError(error)) {
+                return {
+                    success: false,
+                    code: 'TIME_BUDGET_EXCEEDED',
+                    stoppedByBudget: true,
+                    upstreamUnavailable: false,
+                    message: 'Chạm giới hạn thời gian xử lý — vui lòng chạy tiếp ở lượt sau',
+                    logs: (api as ClasshubAPI | null)?.logBuffer || []
+                };
             }
             if (isUpstreamError(error)) {
                 return {

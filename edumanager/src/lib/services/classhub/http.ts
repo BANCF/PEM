@@ -26,13 +26,14 @@ const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 export class ClasshubUpstreamError extends Error {
     code: string;
     httpStatus?: number;
-    isTransient = true;
+    isTransient: boolean;
 
     constructor(message: string, httpStatus?: number, code = 'UPSTREAM_UNAVAILABLE') {
         super(message);
         this.name = 'ClasshubUpstreamError';
         this.httpStatus = httpStatus;
         this.code = code;
+        this.isTransient = code !== 'TIME_BUDGET_EXCEEDED';
     }
 }
 
@@ -59,13 +60,22 @@ export function isTransientNetworkError(err: any): boolean {
     return /timeout|ETIMEDOUT|ECONNRESET|ECONNABORTED|socket hang up|fetch failed/i.test(msg);
 }
 
+export function isTimeBudgetError(errOrRes: any): boolean {
+    if (!errOrRes) return false;
+    if (errOrRes?.isTimeBudget === true) return true;
+    const code = String(errOrRes?.code || '').toUpperCase();
+    if (code === 'TIME_BUDGET_EXCEEDED') return true;
+    const msg = String(errOrRes?.message || errOrRes?.error || '');
+    return /TIME_BUDGET_EXCEEDED|Hết ngân sách thời gian|Quá ngân sách thời gian|Không đủ ngân sách thời gian/i.test(msg);
+}
+
 export function isUpstreamError(errOrRes: any): boolean {
     if (!errOrRes) return false;
+    if (isTimeBudgetError(errOrRes)) return false;
     if (errOrRes?.isTransient === true) return true;
     const code = String(errOrRes?.code || '').toUpperCase();
     if (
         code === 'UPSTREAM_UNAVAILABLE' ||
-        code === 'TIME_BUDGET_EXCEEDED' ||
         /^HTTP_(429|502|503|504|520|522|524)$/.test(code)
     ) {
         return true;

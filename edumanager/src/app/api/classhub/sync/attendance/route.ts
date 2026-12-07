@@ -18,6 +18,7 @@ export async function POST(request: Request) {
       await resolveClasshubTargetUid(request, requestedTargetUid);
 
     const forceSync = body.forceSync === true;
+    const ignoreBlock = body.ignoreBlock === true;
     const dryRun = body.dryRun === true;
     const catchUpDays = body.catchUpDays ? Number(body.catchUpDays) : undefined;
     const targetClasses = Array.isArray(body.targetClasses) ? body.targetClasses : [];
@@ -27,6 +28,7 @@ export async function POST(request: Request) {
 
     const result = await ClassHubService.pushAttendance(targetUid, {
       forceSync,
+      ignoreBlock,
       dryRun,
       catchUpDays,
       targetClasses,
