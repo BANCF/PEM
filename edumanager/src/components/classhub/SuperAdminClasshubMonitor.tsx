@@ -70,6 +70,13 @@ export default function SuperAdminClasshubMonitor({
   const [globalEnabled, setGlobalEnabled] = useState<boolean>(false);
   const [cronStatus, setCronStatus] = useState<AdminCronStatusInfo | null>(null);
   const [triggeringCron, setTriggeringCron] = useState<boolean>(false);
+  const [cronProgress, setCronProgress] = useState<{
+    batch: number;
+    totalProcessed: number;
+    remaining: number | null;
+    lastMessage?: string;
+  } | null>(null);
+  const abortCronRef = useRef<boolean>(false);
 
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [filterMode, setFilterMode] = useState<FilterMode>("all");
@@ -204,47 +211,162 @@ export default function SuperAdminClasshubMonitor({
   }, [filteredTeachers, filterMode, searchQuery]);
 
   const triggerCronNow = async () => {
-    if (!user || loading || triggeringCron || bulkRunning) return;
+    if (!user || loading || triggeringCron || bulkRunning || rowBusyUid) return;
+    const MAX_MANUAL_CRON_BATCHES = 12;
+    const INTER_BATCH_DELAY_MS = 2500;
+
+    abortCronRef.current = false;
     setTriggeringCron(true);
-    const toastId = toast.loading("⚡ Đang kích 1 nhịp Cron điểm danh tự động...");
+    setCronProgress({
+      batch: 1,
+      totalProcessed: 0,
+      remaining: cronStatus?.remainingTasks ?? null,
+    });
+    const toastId = toast.loading("⚡ Đang xả hàng đợi Cron (đợt 1)...");
+
+    let totalProcessed = 0;
+    let batchesDone = 0;
+    let lastRemaining: number | null = null;
+    let stopReason:
+      | "drained"
+      | "aborted"
+      | "busy"
+      | "upstream"
+      | "error"
+      | "no_progress"
+      | "max_batches" = "drained";
+    let errorMsg = "";
+    let holderSource = "";
+
     try {
-      const idToken = await user.getIdToken();
-      const res = await fetch("/api/classhub/admin/trigger-cron", {
-        method: "POST",
-        headers: { Authorization: `Bearer ${idToken}` },
-      });
-      const data = await res.json();
-      if (!data?.success) {
-        toast.error(data?.error || data?.message || "Kích nhịp Cron thất bại", {
-          id: toastId,
+      for (let batch = 1; batch <= MAX_MANUAL_CRON_BATCHES; batch++) {
+        if (abortCronRef.current) {
+          stopReason = "aborted";
+          break;
+        }
+
+        setCronProgress({
+          batch,
+          totalProcessed,
+          remaining: lastRemaining,
         });
-      } else if (data?.busy) {
-        toast.success(
-          `⏳ Đang có lượt Cron khác (${data.holderSource || "cron"}) chạy.`,
+        toast.loading(
+          `⚡ Đang xả hàng đợi Cron (đợt ${batch}, đã chạy ${totalProcessed} GV${
+            lastRemaining !== null ? `, còn ~${lastRemaining}` : ""
+          })...`,
           { id: toastId }
         );
-      } else if (data?.upstreamUnavailable) {
-        toast.error(
-          "⚠️ ClassHub (idcloud.vn) đang quá tải 502/timeout — đã tạm ngắt mạch.",
-          { id: toastId }
-        );
-      } else {
+
+        const idToken = await user.getIdToken();
+        const res = await fetch("/api/classhub/admin/trigger-cron", {
+          method: "POST",
+          headers: { Authorization: `Bearer ${idToken}` },
+        });
+        const data = await res.json().catch(() => null);
+
+        if (!res.ok || !data?.success) {
+          stopReason = "error";
+          errorMsg = data?.error || data?.message || `HTTP ${res.status}`;
+          break;
+        }
+
+        batchesDone++;
+
+        if (data?.busy) {
+          stopReason = "busy";
+          holderSource = String(data.holderSource || "cron");
+          break;
+        }
+
         const processed = Number(data?.processedCount || 0);
         const remaining = Number(data?.remainingTasks || 0);
+        totalProcessed += processed;
+        lastRemaining = remaining;
+
+        setCronProgress({
+          batch,
+          totalProcessed,
+          remaining,
+          lastMessage: data?.message,
+        });
+
+        await loadOverview(true);
+
+        if (data?.upstreamUnavailable) {
+          stopReason = "upstream";
+          break;
+        }
+        if (remaining <= 0) {
+          stopReason = "drained";
+          break;
+        }
+        if (processed <= 0) {
+          stopReason = "no_progress";
+          break;
+        }
+        if (abortCronRef.current) {
+          stopReason = "aborted";
+          break;
+        }
+        if (batch >= MAX_MANUAL_CRON_BATCHES) {
+          stopReason = "max_batches";
+          break;
+        }
+
+        // Nghỉ ngắn giữa các đợt để giảm tải cho ClassHub và kiểm tra nút Dừng tức thời
+        for (let elapsed = 0; elapsed < INTER_BATCH_DELAY_MS; elapsed += 250) {
+          if (abortCronRef.current) break;
+          await new Promise((r) => setTimeout(r, 250));
+        }
+        if (abortCronRef.current) {
+          stopReason = "aborted";
+          break;
+        }
+      }
+
+      if (stopReason === "error") {
+        toast.error(
+          `Lỗi khi xả Cron (${batchesDone} đợt, ${totalProcessed} GV): ${errorMsg}`,
+          { id: toastId, duration: 6000 }
+        );
+      } else if (stopReason === "upstream") {
+        toast.error(
+          `⚠️ ClassHub quá tải 502/timeout — đã dừng an toàn sau ${batchesDone} đợt (${totalProcessed} GV${
+            lastRemaining !== null ? `, còn ${lastRemaining} GV` : ""
+          }).`,
+          { id: toastId, duration: 6000 }
+        );
+      } else if (stopReason === "busy") {
         toast.success(
-          processed > 0
-            ? `⚡ Nhịp Cron xong: đã xử lý ${processed} GV${
-                remaining > 0 ? `, còn ${remaining} GV chờ nhịp kế` : ""
-              }`
-            : `✅ Hàng đợi sạch (không có GV nào cần xử lý ngay)`,
-          { id: toastId }
+          `⏳ Đang có lượt Cron khác (${holderSource}) chạy — đã dừng nối đợt.`,
+          { id: toastId, duration: 5000 }
+        );
+      } else if (stopReason === "aborted") {
+        toast.success(
+          `⏹️ Đã dừng xả Cron sau ${batchesDone} đợt: xử lý ${totalProcessed} lượt GV${
+            lastRemaining && lastRemaining > 0 ? `, còn ${lastRemaining} GV` : ""
+          }.`,
+          { id: toastId, duration: 5000 }
+        );
+      } else if (stopReason === "max_batches" && lastRemaining && lastRemaining > 0) {
+        toast.success(
+          `⚡ Đã chạy ${batchesDone} đợt (${totalProcessed} lượt GV), vẫn còn ${lastRemaining} GV — bấm lại nếu muốn xả tiếp.`,
+          { id: toastId, duration: 6000 }
+        );
+      } else {
+        toast.success(
+          totalProcessed > 0
+            ? `✅ Đã xả sạch hàng đợi Cron qua ${batchesDone} đợt (${totalProcessed} lượt GV)!`
+            : "✅ Hàng đợi sạch (không có GV nào cần xử lý ngay).",
+          { id: toastId, duration: 5000 }
         );
       }
-      await loadOverview(true);
     } catch (e: any) {
       toast.error(e?.message || "Lỗi kết nối khi kích Cron", { id: toastId });
     } finally {
+      abortCronRef.current = false;
       setTriggeringCron(false);
+      setCronProgress(null);
     }
   };
 
@@ -611,7 +733,7 @@ export default function SuperAdminClasshubMonitor({
           <button
             type="button"
             onClick={triggerCronNow}
-            disabled={loading || triggeringCron || Boolean(bulkRunning)}
+            disabled={loading || triggeringCron || Boolean(bulkRunning) || Boolean(rowBusyUid)}
             className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-bold shadow-sm transition-colors disabled:opacity-50"
           >
             {triggeringCron ? (
@@ -619,7 +741,9 @@ export default function SuperAdminClasshubMonitor({
             ) : (
               <Zap size={14} />
             )}
-            ⚡ Chạy 1 nhịp Cron ngay
+            {triggeringCron && cronProgress
+              ? `Đang xả đợt ${cronProgress.batch}...`
+              : "⚡ Chạy Cron xả hàng đợi"}
           </button>
 
           <button
@@ -697,7 +821,7 @@ export default function SuperAdminClasshubMonitor({
           ) : (
             <span className="text-slate-600">
               Chưa có nhật ký nhịp Cron nào — hệ thống sẽ tự ghi nhận khi nhịp Cron đầu tiên chạy hoặc nhấn{" "}
-              <strong>⚡ Chạy 1 nhịp Cron ngay</strong>.
+              <strong>⚡ Chạy Cron xả hàng đợi</strong>.
             </span>
           )}
         </div>
@@ -718,6 +842,35 @@ export default function SuperAdminClasshubMonitor({
           )}
         </div>
       </div>
+
+      {/* THANH TIẾN TRÌNH XẢ HÀNG ĐỢI CRON */}
+      {triggeringCron && cronProgress && (
+        <div className="bg-amber-50 border border-amber-200 rounded-2xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 text-xs text-amber-950 font-medium">
+            <Loader2 size={16} className="animate-spin text-amber-600 shrink-0" />
+            <span>
+              Đang xả hàng đợi Cron{" "}
+              <strong>đợt {cronProgress.batch}</strong> · Đã chạy:{" "}
+              <strong className="text-emerald-700">{cronProgress.totalProcessed} lượt GV</strong>
+              {cronProgress.remaining !== null && (
+                <>
+                  {" "}· Còn chờ:{" "}
+                  <strong className="text-amber-800">{cronProgress.remaining} GV</strong>
+                </>
+              )}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              abortCronRef.current = true;
+            }}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold shrink-0"
+          >
+            <Square size={12} /> ⛔ Dừng
+          </button>
+        </div>
+      )}
 
       {/* 5 THẺ THỐNG KÊ KPI */}
       {summary && (
@@ -839,7 +992,7 @@ export default function SuperAdminClasshubMonitor({
             <button
               type="button"
               onClick={() => runBulkAction("scout")}
-              disabled={loading || Boolean(bulkRunning) || Boolean(rowBusyUid)}
+              disabled={loading || triggeringCron || Boolean(bulkRunning) || Boolean(rowBusyUid)}
               className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold transition-colors disabled:opacity-50"
             >
               <Search size={14} />
@@ -849,7 +1002,7 @@ export default function SuperAdminClasshubMonitor({
             <button
               type="button"
               onClick={() => runBulkAction("attend")}
-              disabled={loading || Boolean(bulkRunning) || Boolean(rowBusyUid)}
+              disabled={loading || triggeringCron || Boolean(bulkRunning) || Boolean(rowBusyUid)}
               className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-sm transition-colors disabled:opacity-50"
             >
               <Sparkles size={14} />

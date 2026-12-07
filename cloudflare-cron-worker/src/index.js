@@ -1,6 +1,7 @@
 const DEFAULT_TARGET_URL = "https://pem-snowy.vercel.app/api/cron/classhub-auto";
-const MAX_BATCHES_PER_TICK = 4;
-const INTER_BATCH_DELAY_MS = 4000;
+const MAX_BATCHES_PER_TICK = 8;
+const INTER_BATCH_DELAY_MS = 2500;
+const MAX_TICK_WALL_MS = 250000;
 const FETCH_TIMEOUT_MS = 58000;
 
 function delay(ms) {
@@ -53,12 +54,27 @@ export async function runCronBatches(env, opts = {}) {
   }
 
   const maxBatches = Math.max(1, Math.min(MAX_BATCHES_PER_TICK, Number(opts.maxBatches || MAX_BATCHES_PER_TICK)));
+  const maxWallMs = Math.max(1000, Number(opts.maxWallMs || MAX_TICK_WALL_MS));
   const cronName = String(opts.cron || "manual");
   const forceFirst = Boolean(opts.force);
+  const tickStartTs = Date.now();
   const results = [];
   let consecutiveErrors = 0;
 
   for (let batch = 1; batch <= maxBatches; batch++) {
+    if (batch > 1 && Date.now() - tickStartTs >= maxWallMs) {
+      console.log(
+        JSON.stringify({
+          event: "cf_cron_wall_limit",
+          cron: cronName,
+          batch,
+          elapsedMs: Date.now() - tickStartTs,
+          maxWallMs,
+        })
+      );
+      break;
+    }
+
     const url = new URL(targetUrl);
     url.searchParams.set("key", cronKey);
     url.searchParams.set("source", "cf-cron");
