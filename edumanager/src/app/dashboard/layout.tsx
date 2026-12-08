@@ -3,7 +3,7 @@
 import React from "react";
 import ProtectedRoute from "@/components/ProtectedRoute";
 import { useAuth } from "@/contexts/AuthContext";
-import { LogOut, Home, FileText, Settings, Users, Menu, X, Bell, Building2, ShieldAlert, GraduationCap, Calendar, Award, User, ClipboardList, ClipboardCheck, ThumbsUp } from "lucide-react";
+import { LogOut, Home, FileText, Settings, Users, Menu, X, Bell, Building2, ShieldAlert, GraduationCap, Calendar, Award, User, ClipboardList, ClipboardCheck, ThumbsUp, Clock } from "lucide-react";
 import { auth, db } from "@/lib/firebase/client";
 import { signOut } from "firebase/auth";
 import toast from "react-hot-toast";
@@ -34,6 +34,7 @@ export default function DashboardLayout({
     grades: true,
     evaluations: true,
     schedule: true,
+    teachingLoad: false,
     certificates: true,
     classhubAttendance: false,
     fanpage: false
@@ -51,6 +52,7 @@ export default function DashboardLayout({
             grades: data.features.grades ?? true,
             evaluations: data.features.evaluations ?? true,
             schedule: data.features.schedule ?? true,
+            teachingLoad: data.features.teachingLoad ?? false,
             certificates: data.features.certificates ?? true,
             classhubAttendance: data.features.classhubAttendance ?? false,
             fanpage: data.features.fanpage ?? false,
@@ -121,6 +123,7 @@ export default function DashboardLayout({
     "/dashboard/grades": "grades",
     "/dashboard/evaluations": "evaluations",
     "/dashboard/schedule": "schedule",
+    "/dashboard/teaching-load": "teachingLoad",
     "/dashboard/certificates": "certificates",
     "/dashboard/classhub-attendance": "classhubAttendance",
     "/dashboard/profile": "classhubAttendance",
@@ -187,6 +190,7 @@ export default function DashboardLayout({
             <NavLink href="/dashboard/grades" icon={BookOpen} locked={!features.grades && actualProfile?.role !== "ADMIN" && actualProfile?.role !== "SUPER_ADMIN"}>Sổ điểm</NavLink>
             <NavLink href="/dashboard/evaluations" icon={FileText} locked={!features.evaluations && actualProfile?.role !== "ADMIN" && actualProfile?.role !== "SUPER_ADMIN"}>Phiếu Đánh giá</NavLink>
             <NavLink href="/dashboard/schedule" icon={Calendar} locked={!features.schedule && actualProfile?.role !== "ADMIN" && actualProfile?.role !== "SUPER_ADMIN"}>Thời khóa biểu</NavLink>
+            <NavLink href="/dashboard/teaching-load" icon={Clock} locked={!features.teachingLoad && actualProfile?.role !== "ADMIN" && actualProfile?.role !== "SUPER_ADMIN"}>Tổng số tiết</NavLink>
             <NavLink href="/dashboard/work-schedule" icon={ClipboardList}>Lịch làm việc</NavLink>
             {(features.fanpage || profile?.canUseFanpage === true || actualProfile?.role === "SUPER_ADMIN") && (
               <NavLink href="/dashboard/fanpage" icon={ThumbsUp}>Tương tác Fanpage</NavLink>

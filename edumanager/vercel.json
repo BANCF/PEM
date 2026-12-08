@@ -3,6 +3,10 @@
     {
       "path": "/api/cron/classhub-auto",
       "schedule": "18 9 * * 1-6"
+    },
+    {
+      "path": "/api/cron/teaching-load",
+      "schedule": "0 1 * * 1"
     }
   ]
 }
