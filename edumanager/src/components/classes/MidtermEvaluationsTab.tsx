@@ -12,6 +12,7 @@ import {
   SubjectScore,
 } from "@/lib/services/midterm-evaluation.service";
 import { gradeService, GradeData } from "@/lib/services/grade.service";
+import { computeSemesterResult, detectSubjectGradeMode } from "@/lib/services/tt22GradeRules";
 import { Loader2, Save, Printer, Download, Upload, RefreshCw, CheckCircle2, AlertCircle, Sparkles } from "lucide-react";
 import * as XLSX from "xlsx";
 import toast from "react-hot-toast";
@@ -231,35 +232,38 @@ export default function MidtermEvaluationsTab({
               const tx1 = parseVal(sc.tx1);
               const tx2 = parseVal(sc.tx2);
               const gk = parseVal(sc.gk);
+              const targetSubject = existG?.subject || subjConfig.name;
+              const gradeMode = existG?.gradeMode || detectSubjectGradeMode(targetSubject);
 
-              // Tính lại điểm trung bình
-              const tx = [tx1, tx2, existG?.tx3, existG?.tx4].filter((val) => val !== null && val !== undefined) as number[];
-              let total = tx.reduce((a, b) => a + b, 0);
-              let divisor = tx.length;
-              if (gk != null) {
-                total += gk * 2;
-                divisor += 2;
-              }
-              if (existG?.ck != null) {
-                total += existG.ck * 3;
-                divisor += 3;
-              }
-              const average = divisor > 0 ? Math.round((total / divisor) * 10) / 10 : null;
+              const computed = computeSemesterResult(
+                {
+                  tx1,
+                  tx2,
+                  tx3: existG?.tx3 ?? null,
+                  tx4: existG?.tx4 ?? null,
+                  tx5: existG?.tx5 ?? null,
+                  gk,
+                  ck: existG?.ck ?? null,
+                },
+                gradeMode
+              );
 
               gradesToUpdate.push({
                 id: existG?.id,
                 studentId: sid,
                 classId: classData.id!,
-                subject: existG?.subject || subjConfig.name,
+                subject: targetSubject,
                 academicYear: classData.academicYear,
                 semester: semester,
+                gradeMode,
                 tx1: tx1,
                 tx2: tx2,
                 tx3: existG?.tx3 ?? null,
                 tx4: existG?.tx4 ?? null,
+                tx5: existG?.tx5 ?? null,
                 gk: gk,
                 ck: existG?.ck ?? null,
-                average: average,
+                average: computed.value,
                 comment: sc.comment || existG?.comment || "",
               });
             });

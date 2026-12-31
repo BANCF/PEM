@@ -8,6 +8,7 @@ import {
   serverTimestamp,
 } from "firebase/firestore";
 import { db } from "@/lib/firebase/client";
+import type { GradeCellValue, GradeMode } from "./tt22GradeRules";
 
 export interface GradeData {
   id?: string;
@@ -16,21 +17,41 @@ export interface GradeData {
   subject: string;
   academicYear: string;
   semester: number;
-  tx1?: number | null;
-  tx2?: number | null;
-  tx3?: number | null;
-  tx4?: number | null;
-  gk?: number | null;
-  ck?: number | null;
-  average?: number | null;
+  gradeMode?: GradeMode;
+  tx1?: GradeCellValue;
+  tx2?: GradeCellValue;
+  tx3?: GradeCellValue;
+  tx4?: GradeCellValue;
+  tx5?: GradeCellValue;
+  gk?: GradeCellValue;
+  ck?: GradeCellValue;
+  average?: GradeCellValue;
   comment?: string;
+  classhubSyncedAt?: string;
+  classhubSyncStatus?: "pending" | "synced" | "error";
   updatedAt?: any;
 }
 
 const COLLECTION_NAME = "grades";
+const BATCH_CHUNK_SIZE = 400;
+
+function stripUndefinedFields<T extends Record<string, unknown>>(obj: T): Partial<T> {
+  const out: Record<string, unknown> = {};
+  Object.keys(obj).forEach((key) => {
+    if (obj[key] !== undefined) {
+      out[key] = obj[key];
+    }
+  });
+  return out as Partial<T>;
+}
 
 export const gradeService = {
-  async getGrades(classId: string, subject: string, academicYear: string, semester: number): Promise<GradeData[]> {
+  async getGrades(
+    classId: string,
+    subject: string,
+    academicYear: string,
+    semester: number
+  ): Promise<GradeData[]> {
     const q = query(
       collection(db, COLLECTION_NAME),
       where("classId", "==", classId),
@@ -45,7 +66,11 @@ export const gradeService = {
     })) as GradeData[];
   },
 
-  async getAllSemesterGrades(classId: string, subject: string, academicYear: string): Promise<GradeData[]> {
+  async getAllSemesterGrades(
+    classId: string,
+    subject: string,
+    academicYear: string
+  ): Promise<GradeData[]> {
     const q = query(
       collection(db, COLLECTION_NAME),
       where("classId", "==", classId),
@@ -59,7 +84,10 @@ export const gradeService = {
     })) as GradeData[];
   },
 
-  async getAllGradesForClass(classId: string, academicYear: string): Promise<GradeData[]> {
+  async getAllGradesForClass(
+    classId: string,
+    academicYear: string
+  ): Promise<GradeData[]> {
     const q = query(
       collection(db, COLLECTION_NAME),
       where("classId", "==", classId),
@@ -73,23 +101,34 @@ export const gradeService = {
   },
 
   async saveGradesBatch(grades: GradeData[]): Promise<void> {
-    const batch = writeBatch(db);
+    if (!grades || grades.length === 0) return;
     const colRef = collection(db, COLLECTION_NAME);
 
-    grades.forEach((grade) => {
-      if (grade.id) {
-        // Cập nhật điểm đã có
-        const docRef = doc(db, COLLECTION_NAME, grade.id);
-        const dataToUpdate = { ...grade, updatedAt: serverTimestamp() };
-        delete dataToUpdate.id; // Không update trường id
-        batch.update(docRef, dataToUpdate);
-      } else {
-        // Thêm điểm mới
-        const docRef = doc(colRef);
-        batch.set(docRef, { ...grade, updatedAt: serverTimestamp() });
-      }
-    });
+    for (let i = 0; i < grades.length; i += BATCH_CHUNK_SIZE) {
+      const chunk = grades.slice(i, i + BATCH_CHUNK_SIZE);
+      const batch = writeBatch(db);
 
-    await batch.commit();
+      chunk.forEach((grade) => {
+        if (grade.id) {
+          const docRef = doc(db, COLLECTION_NAME, grade.id);
+          const dataToUpdate = stripUndefinedFields({
+            ...grade,
+            updatedAt: serverTimestamp(),
+          });
+          delete dataToUpdate.id;
+          batch.update(docRef, dataToUpdate);
+        } else {
+          const docRef = doc(colRef);
+          const dataToCreate = stripUndefinedFields({
+            ...grade,
+            updatedAt: serverTimestamp(),
+          });
+          delete dataToCreate.id;
+          batch.set(docRef, dataToCreate);
+        }
+      });
+
+      await batch.commit();
+    }
   },
 };
