@@ -33,6 +33,11 @@ import {
 } from './classhub/multiTeacher';
 import { decodeOhkeText } from './classhub/text';
 import { extractClassDateYmd, getClassUnlockInfo, ymdVN } from './classhub/time';
+import type {
+    ClasshubGradeColumnKey,
+    ClasshubGradeSyncPayload,
+    ClasshubGradeSyncValidationSummary
+} from './classhub/gradeSyncTypes';
 
 const IDCLOUD_LOGIN_URL = 'https://idcloud.vn/61892/appstart/digitalismspace/jsonPostSignIn';
 const RUN_LOCK_TTL_MS = 65 * 1000; // Khoá chống chạy chồng 65s
@@ -1076,8 +1081,89 @@ export class ClassHubService {
         }
     }
 
-    static async pushGrades(uid: string, payload: any) {
-        console.log('[ClassHub] Pushing grades payload:', payload);
-        return { success: true };
+    static async pushGrades(uid: string, payload: ClasshubGradeSyncPayload): Promise<{
+        success: boolean;
+        code?: string;
+        message: string;
+        validatedSummary?: ClasshubGradeSyncValidationSummary;
+    }> {
+        if (
+            !payload ||
+            !payload.classId ||
+            !payload.subject ||
+            !payload.academicYear ||
+            (payload.semester !== 1 && payload.semester !== 2) ||
+            !Array.isArray(payload.rows)
+        ) {
+            return {
+                success: false,
+                code: 'INVALID_PAYLOAD',
+                message: 'Dữ liệu đồng bộ điểm không hợp lệ (thiếu lớp, môn học, học kỳ hoặc danh sách học sinh).'
+            };
+        }
+
+        const userDoc = await adminDb.collection('users').doc(uid).get();
+        const userData = userDoc.exists ? userDoc.data() || {} : {};
+        const hasLinkedAccount = Boolean(userData.classhubUsername && userData.classhubPassword);
+        const classhubStatus = String(userData.classhubStatus || 'NONE');
+
+        const columns: ClasshubGradeColumnKey[] = ['TX1', 'TX2', 'TX3', 'TX4', 'TX5', 'GK', 'CK'];
+        const columnCounts: Record<ClasshubGradeColumnKey, number> = {
+            TX1: 0,
+            TX2: 0,
+            TX3: 0,
+            TX4: 0,
+            TX5: 0,
+            GK: 0,
+            CK: 0
+        };
+
+        const seenNames = new Map<string, string>();
+        const duplicateSet = new Set<string>();
+        let missingMoetCodeCount = 0;
+        let totalScoreCount = 0;
+
+        for (const row of payload.rows) {
+            if (!/^\d{8,12}$/.test(String(row.studentCode || '').trim())) {
+                missingMoetCodeCount++;
+            }
+            const normName = String(row.fullName || '')
+                .normalize('NFC')
+                .replace(/\s+/g, ' ')
+                .trim()
+                .toLowerCase();
+            if (normName) {
+                if (seenNames.has(normName)) {
+                    duplicateSet.add(seenNames.get(normName)!);
+                } else {
+                    seenNames.set(normName, row.fullName);
+                }
+            }
+            for (const col of columns) {
+                const val = row.scores?.[col];
+                if (val !== null && val !== undefined && String(val).trim() !== '') {
+                    columnCounts[col]++;
+                    totalScoreCount++;
+                }
+            }
+        }
+
+        const validatedSummary: ClasshubGradeSyncValidationSummary = {
+            totalRows: payload.rows.length,
+            columnCounts,
+            totalScoreCount,
+            duplicateNames: Array.from(duplicateSet),
+            missingMoetCodeCount,
+            hasLinkedAccount,
+            classhubStatus
+        };
+
+        return {
+            success: false,
+            code: 'PHASE_2_PENDING',
+            message:
+                'Đã kiểm tra & đóng gói xong dữ liệu điểm chuẩn CSDL. Kết nối API đẩy điểm tự động trực tiếp lên ClassHub (idcloud.vn) đang ở Pha 2 — hiện tại hãy xuất file Excel CSDL để dùng với ClassHub Pro Tools.',
+            validatedSummary
+        };
     }
 }

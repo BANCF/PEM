@@ -8,8 +8,8 @@ import {
   serverTimestamp,
 } from "firebase/firestore";
 import { db } from "@/lib/firebase/client";
-
 import { GradeData } from "@/lib/services/grade.service";
+import { isNumericGrade } from "@/lib/services/tt22GradeRules";
 
 export interface SubjectScore {
   tx1?: number | string | null;
@@ -66,14 +66,31 @@ export const MIDTERM_SUBJECTS: MidtermSubjectConfig[] = [
     name: "Khoa học tự nhiên",
     isEvaluationOnly: false,
     hasComment: false,
-    aliases: ["khoa học tự nhiên", "khtn", "vật lý", "hóa học", "sinh học", "vat ly", "hoa hoc", "sinh hoc"],
+    aliases: [
+      "khoa học tự nhiên",
+      "khtn",
+      "vật lý",
+      "hóa học",
+      "sinh học",
+      "vat ly",
+      "hoa hoc",
+      "sinh hoc",
+    ],
   },
   {
     id: "lsdl",
     name: "Lịch sử - Địa Lý",
     isEvaluationOnly: false,
     hasComment: false,
-    aliases: ["lịch sử - địa lý", "lịch sử - địa lí", "lịch sử và địa lí", "lịch sử", "địa lý", "lich su", "dia ly"],
+    aliases: [
+      "lịch sử - địa lý",
+      "lịch sử - địa lí",
+      "lịch sử và địa lí",
+      "lịch sử",
+      "địa lý",
+      "lich su",
+      "dia ly",
+    ],
   },
   {
     id: "gdcd",
@@ -101,11 +118,40 @@ export const MIDTERM_SUBJECTS: MidtermSubjectConfig[] = [
     name: "Âm nhạc - Mĩ thuật - Thể dục",
     isEvaluationOnly: true,
     hasComment: false,
-    aliases: ["âm nhạc - mĩ thuật - thể dục", "thể dục", "nghệ thuật", "âm nhạc", "mĩ thuật", "gdqp", "giáo dục thể chất"],
+    aliases: [
+      "âm nhạc - mĩ thuật - thể dục",
+      "thể dục",
+      "nghệ thuật",
+      "âm nhạc",
+      "mĩ thuật",
+      "mỹ thuật",
+      "gdqp",
+      "giáo dục thể chất",
+      "gdtc",
+    ],
   },
 ];
 
 const COLLECTION_NAME = "midterm_evaluations";
+
+function deriveEvaluationTextFromGrade(grade: GradeData): string {
+  const vals = [grade.tx1, grade.tx2, grade.tx3, grade.tx4, grade.tx5, grade.gk, grade.ck];
+  if (vals.includes("CĐ")) return "Chưa đạt";
+  if (vals.includes("Đ") || vals.includes("M")) return "Đạt";
+  const hasScore = vals.some((v) => v !== null && v !== undefined && String(v) !== "");
+  return hasScore ? "Đạt" : "";
+}
+
+function toNumericMidtermScore(val: unknown): number | null | undefined {
+  if (val === undefined) return undefined;
+  if (val === null || val === "") return null;
+  if (isNumericGrade(val)) return val;
+  if (typeof val === "string") {
+    const n = Number(val.replace(",", "."));
+    if (Number.isFinite(n) && n >= 0 && n <= 10) return n;
+  }
+  return null;
+}
 
 export const midtermEvaluationService = {
   /**
@@ -160,16 +206,15 @@ export const midtermEvaluationService = {
     if (!subjectName) return undefined;
     const clean = subjectName.trim().toLowerCase();
     return MIDTERM_SUBJECTS.find(
-      (s) => s.id === clean || s.name.toLowerCase() === clean || s.aliases.some((a) => clean.includes(a) || a.includes(clean))
+      (s) =>
+        s.id === clean ||
+        s.name.toLowerCase() === clean ||
+        s.aliases.some((a) => clean.includes(a) || a.includes(clean))
     );
   },
 
   /**
    * Đồng bộ điểm từ Sổ điểm (GradeData) sang Phiếu báo điểm giữa kỳ (MidtermEvaluationData)
-   * ĐẢM BẢO AN TOÀN TUYỆT ĐỐI:
-   * - Chỉ cập nhật thông tin của môn tương ứng (subjectName).
-   * - Giữ nguyên 100% dữ liệu các môn học khác và generalComment của GVCN.
-   * - Giữ nguyên nhận xét cũ của môn nếu grade.comment để trống.
    */
   async syncSubjectGradesToMidterm(
     classId: string,
@@ -180,12 +225,17 @@ export const midtermEvaluationService = {
   ): Promise<number> {
     const subjConfig = this.findSubjectConfig(subjectName);
     if (!subjConfig) {
-      console.warn(`[syncSubjectGradesToMidterm] Không tìm thấy cấu hình môn học cho "${subjectName}"`);
+      console.warn(
+        `[syncSubjectGradesToMidterm] Không tìm thấy cấu hình môn học cho "${subjectName}"`
+      );
       return 0;
     }
 
-    // Lấy dữ liệu midterm hiện có của lớp trong kỳ này
-    const existingEvals = await this.getEvaluationsByClassAndSemester(classId, academicYear, semester);
+    const existingEvals = await this.getEvaluationsByClassAndSemester(
+      classId,
+      academicYear,
+      semester
+    );
     const evalMap: Record<string, MidtermEvaluationData> = {};
     existingEvals.forEach((e) => {
       evalMap[e.studentId] = e;
@@ -200,7 +250,6 @@ export const midtermEvaluationService = {
 
       let currentEval = evalMap[studentId];
       if (!currentEval) {
-        // Tạo khung ban đầu cho học sinh nếu chưa có
         const defaultSubjects: Record<string, SubjectScore> = {};
         MIDTERM_SUBJECTS.forEach((subj) => {
           defaultSubjects[subj.id] = {
@@ -232,22 +281,26 @@ export const midtermEvaluationService = {
       };
 
       if (subjConfig.isEvaluationOnly) {
-        const hasAnyScore =
-          (grade.tx1 !== null && grade.tx1 !== undefined) ||
-          (grade.gk !== null && grade.gk !== undefined) ||
-          (grade.ck !== null && grade.ck !== undefined);
+        const derivedEval = deriveEvaluationTextFromGrade(grade);
         currentEval.subjects[subjConfig.id] = {
           ...existingSubj,
-          evaluation: hasAnyScore ? "Đạt" : existingSubj.evaluation || "Đạt",
+          evaluation: derivedEval || existingSubj.evaluation || "Đạt",
           comment: grade.comment || existingSubj.comment || "",
         };
       } else {
+        const tx1 = toNumericMidtermScore(grade.tx1);
+        const tx2 = toNumericMidtermScore(grade.tx2);
+        const gk = toNumericMidtermScore(grade.gk);
+
         currentEval.subjects[subjConfig.id] = {
           ...existingSubj,
-          tx1: grade.tx1 !== undefined ? grade.tx1 : existingSubj.tx1 ?? null,
-          tx2: grade.tx2 !== undefined ? grade.tx2 : existingSubj.tx2 ?? null,
-          gk: grade.gk !== undefined ? grade.gk : existingSubj.gk ?? null,
-          comment: grade.comment !== undefined && grade.comment !== "" ? grade.comment : (existingSubj.comment || ""),
+          tx1: tx1 !== undefined ? tx1 : existingSubj.tx1 ?? null,
+          tx2: tx2 !== undefined ? tx2 : existingSubj.tx2 ?? null,
+          gk: gk !== undefined ? gk : existingSubj.gk ?? null,
+          comment:
+            grade.comment !== undefined && grade.comment !== ""
+              ? grade.comment
+              : existingSubj.comment || "",
         };
       }
 
@@ -264,8 +317,6 @@ export const midtermEvaluationService = {
 
   /**
    * Kết hợp dữ liệu Phiếu điểm giữa kỳ với dữ liệu Sổ điểm môn học.
-   * Tự động điền các điểm TX1, TX2, GK từ Sổ điểm vào những môn học chưa có điểm trên phiếu.
-   * Tuyệt đối không ghi đè nếu trên phiếu đã có điểm hoặc nhận xét.
    */
   mergeEvaluationsWithGrades(
     evaluations: Record<string, MidtermEvaluationData>,
@@ -292,21 +343,36 @@ export const midtermEvaluationService = {
 
       if (cfg.isEvaluationOnly) {
         if (!currentSubj.evaluation) {
-          const hasAny = g.tx1 != null || g.gk != null || g.ck != null;
-          currentSubj.evaluation = hasAny ? "Đạt" : "Đạt";
+          currentSubj.evaluation = deriveEvaluationTextFromGrade(g) || "Đạt";
         }
         if (!currentSubj.comment && g.comment) {
           currentSubj.comment = g.comment;
         }
       } else {
-        if ((currentSubj.tx1 === null || currentSubj.tx1 === undefined) && g.tx1 !== null && g.tx1 !== undefined) {
-          currentSubj.tx1 = g.tx1;
+        const tx1 = toNumericMidtermScore(g.tx1);
+        const tx2 = toNumericMidtermScore(g.tx2);
+        const gk = toNumericMidtermScore(g.gk);
+
+        if (
+          (currentSubj.tx1 === null || currentSubj.tx1 === undefined) &&
+          tx1 !== null &&
+          tx1 !== undefined
+        ) {
+          currentSubj.tx1 = tx1;
         }
-        if ((currentSubj.tx2 === null || currentSubj.tx2 === undefined) && g.tx2 !== null && g.tx2 !== undefined) {
-          currentSubj.tx2 = g.tx2;
+        if (
+          (currentSubj.tx2 === null || currentSubj.tx2 === undefined) &&
+          tx2 !== null &&
+          tx2 !== undefined
+        ) {
+          currentSubj.tx2 = tx2;
         }
-        if ((currentSubj.gk === null || currentSubj.gk === undefined) && g.gk !== null && g.gk !== undefined) {
-          currentSubj.gk = g.gk;
+        if (
+          (currentSubj.gk === null || currentSubj.gk === undefined) &&
+          gk !== null &&
+          gk !== undefined
+        ) {
+          currentSubj.gk = gk;
         }
         if (!currentSubj.comment && g.comment) {
           currentSubj.comment = g.comment;
