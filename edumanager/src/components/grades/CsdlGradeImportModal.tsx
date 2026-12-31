@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { ClassData } from "@/lib/services/class.service";
 import {
   StudentBatchSyncCreate,
@@ -22,6 +22,14 @@ import {
   type ParsedCsdlSheet,
   type ParsedCsdlStudentRow,
 } from "@/lib/services/csdlGradeExcel";
+import {
+  inspectCsdlExcelFile,
+  type CsdlWorkbookInspection,
+} from "@/lib/services/csdlExcelInspector";
+import {
+  buildTemplateStorageKey,
+  saveCsdlTemplate,
+} from "@/lib/services/csdlTemplateStore";
 import {
   computeSemesterResult,
   detectSubjectGradeMode,
@@ -53,6 +61,8 @@ interface SingleModeProps {
   semester: 1 | 2;
   gradeMode: GradeMode;
   profile: UserProfile | null;
+  initialFile?: File | null;
+  onTemplateSaved?: () => void;
   onOpenDetailedSync?: (file: File) => void;
   onApplyGrades: (params: {
     parsedByStudentId: Record<string, Partial<GradeData>>;
@@ -76,6 +86,8 @@ type CsdlGradeImportModalProps = SingleModeProps | BatchModeProps;
 interface BatchQueueItem {
   id: string;
   sheet: ParsedCsdlSheet;
+  formatLabel: string;
+  canRoundtrip: boolean;
   enabled: boolean;
   targetAssignmentId: string;
   semester: 1 | 2;
@@ -106,17 +118,74 @@ export default function CsdlGradeImportModal(props: CsdlGradeImportModalProps) {
 
   // Single mode states
   const [singleFile, setSingleFile] = useState<File | null>(null);
+  const [singleBuffer, setSingleBuffer] = useState<ArrayBuffer | null>(null);
+  const [singleInspection, setSingleInspection] =
+    useState<CsdlWorkbookInspection | null>(null);
   const [singleSheets, setSingleSheets] = useState<ParsedCsdlSheet[]>([]);
   const [singleSheetIdx, setSingleSheetIdx] = useState(0);
   const [syncStudentsBeforeImport, setSyncStudentsBeforeImport] = useState(true);
   const [autoSaveAfterImport, setAutoSaveAfterImport] = useState(true);
+  const [rememberTemplateOnImport, setRememberTemplateOnImport] = useState(true);
 
   // Batch mode states
   const [batchQueue, setBatchQueue] = useState<BatchQueueItem[]>([]);
   const [batchSyncStudents, setBatchSyncStudents] = useState(true);
 
+  const singleInitialFile = props.mode === "single" ? props.initialFile : undefined;
+  const singleClassName = props.mode === "single" ? props.classData.name : "";
+  const singleSubject = props.mode === "single" ? props.subject : "";
+  const singleGradeMode = props.mode === "single" ? props.gradeMode : "score";
+
+  useEffect(() => {
+    if (props.mode !== "single" || !props.isOpen || !singleInitialFile) return;
+    let cancelled = false;
+    singleInitialFile
+      .arrayBuffer()
+      .then(async (buf) => {
+        if (cancelled) return;
+        const parsed = parseCsdlExcelWorkbook(buf, singleInitialFile.name);
+        if (parsed.length === 0) {
+          toast.error("Không tìm thấy bảng điểm hoặc danh sách học sinh hợp lệ.");
+          return;
+        }
+        const inspected = await inspectCsdlExcelFile(buf, singleInitialFile.name, {
+          expectedSubject: singleSubject,
+          expectedGradeMode: singleGradeMode,
+          minTxRequired: getRecommendedTxCount(singleSubject),
+        });
+        if (cancelled) return;
+        setSingleFile(singleInitialFile);
+        setSingleBuffer(buf);
+        setSingleInspection(inspected);
+        setSingleSheets(parsed);
+
+        const targetClassUpper = singleClassName.trim().toUpperCase();
+        const matchIdx = parsed.findIndex(
+          (s) => s.className && s.className.trim().toUpperCase() === targetClassUpper
+        );
+        setSingleSheetIdx(matchIdx >= 0 ? matchIdx : 0);
+        setSyncStudentsBeforeImport(true);
+      })
+      .catch((err) => {
+        console.error("Load initial grade Excel error:", err);
+        toast.error("Lỗi đọc file Excel.");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    props.mode,
+    props.isOpen,
+    singleInitialFile,
+    singleClassName,
+    singleSubject,
+    singleGradeMode,
+  ]);
+
   const handleClose = () => {
     setSingleFile(null);
+    setSingleBuffer(null);
+    setSingleInspection(null);
     setSingleSheets([]);
     setSingleSheetIdx(0);
     setBatchQueue([]);
@@ -135,7 +204,14 @@ export default function CsdlGradeImportModal(props: CsdlGradeImportModalProps) {
         toast.error("Không tìm thấy bảng điểm hoặc danh sách học sinh hợp lệ.");
         return;
       }
+      const inspected = await inspectCsdlExcelFile(buf, file.name, {
+        expectedSubject: props.subject,
+        expectedGradeMode: props.gradeMode,
+        minTxRequired: getRecommendedTxCount(props.subject),
+      });
       setSingleFile(file);
+      setSingleBuffer(buf);
+      setSingleInspection(inspected);
       setSingleSheets(parsed);
 
       const targetClassUpper = props.classData.name.trim().toUpperCase();
@@ -160,12 +236,27 @@ export default function CsdlGradeImportModal(props: CsdlGradeImportModalProps) {
       for (let i = 0; i < files.length; i++) {
         const f = files[i];
         const buf = await f.arrayBuffer();
-        const sheets = parseCsdlExcelWorkbook(buf, f.name);
-        sheets.forEach((sh, sIdx) => {
+        const inspected = await inspectCsdlExcelFile(buf, f.name);
+        const sheets =
+          inspected.sheets.length > 0
+            ? inspected.sheets.map((ins) => ({
+                sheet: ins.sheet,
+                formatLabel: ins.formatLabel,
+                canRoundtrip: ins.canInjectForCsdlRoundtrip,
+              }))
+            : parseCsdlExcelWorkbook(buf, f.name).map((sh) => ({
+                sheet: sh,
+                formatLabel: "Bảng Excel lớp",
+                canRoundtrip: false,
+              }));
+
+        sheets.forEach(({ sheet: sh, formatLabel, canRoundtrip }, sIdx) => {
           const matchedTarget = matchSheetToClassTarget(sh, props.assignments);
           nextQueue.push({
             id: `${f.name}-${sIdx}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
             sheet: sh,
+            formatLabel,
+            canRoundtrip,
             enabled: Boolean(matchedTarget) && sh.scoreCount > 0,
             targetAssignmentId: matchedTarget?.id || "",
             semester: sh.semester || props.defaultSemester || 1,
@@ -278,6 +369,36 @@ export default function CsdlGradeImportModal(props: CsdlGradeImportModalProps) {
         toast.error("Không có học sinh nào khớp với danh sách lớp để nạp điểm.");
         setSubmitting(false);
         return;
+      }
+
+      const activeInspection =
+        singleInspection?.sheets[singleSheetIdx] ||
+        singleInspection?.sheets[0] ||
+        null;
+
+      if (
+        rememberTemplateOnImport &&
+        singleFile &&
+        singleBuffer &&
+        activeInspection?.canInjectForCsdlRoundtrip &&
+        props.classData.id
+      ) {
+        await saveCsdlTemplate({
+          key: buildTemplateStorageKey(
+            props.classData.id,
+            props.subject,
+            props.academicYear,
+            props.semester
+          ),
+          fileName: singleFile.name,
+          savedAt: new Date().toISOString(),
+          formatKind: activeInspection.formatKind,
+          formatLabel: activeInspection.formatLabel,
+          sheetName: activeInspection.sheet.sheetName,
+          studentCount: activeInspection.sheet.students.length,
+          buffer: singleBuffer,
+        });
+        props.onTemplateSaved?.();
       }
 
       await props.onApplyGrades({
@@ -407,7 +528,10 @@ export default function CsdlGradeImportModal(props: CsdlGradeImportModalProps) {
             ck: pItem.parsed.ck ?? null,
             comment: pItem.parsed.comment || prev?.comment || "",
           };
-          merged.average = computeSemesterResult(merged, gradeMode, minTx).value;
+          const semRes = computeSemesterResult(merged, gradeMode, minTx);
+          merged.average = semRes.value;
+          merged.officialAverage = semRes.officialValue;
+          merged.isComplete = semRes.isComplete;
           toSave.push(merged);
         });
 
@@ -547,6 +671,35 @@ export default function CsdlGradeImportModal(props: CsdlGradeImportModalProps) {
 
               {!parsing && activeSingleSheet && singlePlan && (
                 <>
+                  {/* Nhận diện định dạng & Khả năng nạp ngược CSDL */}
+                  {(() => {
+                    const sheetIns =
+                      singleInspection?.sheets[singleSheetIdx] ||
+                      singleInspection?.sheets[0];
+                    if (!sheetIns) return null;
+                    return (
+                      <div
+                        className={`p-3 rounded-xl border text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${
+                          sheetIns.canInjectForCsdlRoundtrip
+                            ? "bg-emerald-50 border-emerald-200 text-emerald-950"
+                            : "bg-slate-50 border-slate-200 text-slate-800"
+                        }`}
+                      >
+                        <div>
+                          <span className="font-bold">Định dạng nhận diện: </span>
+                          <span className="px-2 py-0.5 rounded bg-white border border-slate-300 font-bold mr-2">
+                            {sheetIns.formatLabel}
+                          </span>
+                          <span>
+                            {sheetIns.canInjectForCsdlRoundtrip
+                              ? "— Hỗ trợ bơm điểm từ PEM nạp ngược lại đúng file này lên CSDL."
+                              : `— ${sheetIns.roundtripReason}`}
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })()}
+
                   {/* Metadata + Warnings */}
                   <div className="flex flex-wrap gap-2 text-xs">
                     <span className="px-2.5 py-1 bg-slate-100 rounded-full font-semibold">
@@ -715,15 +868,33 @@ export default function CsdlGradeImportModal(props: CsdlGradeImportModalProps) {
                     </div>
                   </div>
 
-                  <label className="flex items-center gap-2 text-sm font-medium text-slate-700 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={autoSaveAfterImport}
-                      onChange={(e) => setAutoSaveAfterImport(e.target.checked)}
-                      className="w-4 h-4 accent-blue-600"
-                    />
-                    <span>Tự động lưu ngay lên hệ thống (và đồng bộ sang Phiếu GHK) sau khi nạp</span>
-                  </label>
+                  <div className="space-y-2">
+                    <label className="flex items-center gap-2 text-sm font-medium text-slate-700 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={autoSaveAfterImport}
+                        onChange={(e) => setAutoSaveAfterImport(e.target.checked)}
+                        className="w-4 h-4 accent-blue-600"
+                      />
+                      <span>Tự động lưu ngay lên hệ thống (và đồng bộ sang Phiếu GHK) sau khi nạp</span>
+                    </label>
+
+                    {(singleInspection?.sheets[singleSheetIdx] || singleInspection?.sheets[0])
+                      ?.canInjectForCsdlRoundtrip && (
+                      <label className="flex items-center gap-2 text-xs sm:text-sm font-medium text-indigo-800 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={rememberTemplateOnImport}
+                          onChange={(e) => setRememberTemplateOnImport(e.target.checked)}
+                          className="w-4 h-4 accent-indigo-600"
+                        />
+                        <span>
+                          Lưu nhớ file mẫu CSDL này trong trình duyệt để sau này bơm điểm nạp ngược
+                          lên CSDL
+                        </span>
+                      </label>
+                    )}
+                  </div>
                 </>
               )}
             </>
@@ -815,6 +986,16 @@ export default function CsdlGradeImportModal(props: CsdlGradeImportModalProps) {
                                 Nhận diện: Lớp {item.sheet.className || "?"} • Môn{" "}
                                 {item.sheet.subjectName || "?"} • {item.sheet.students.length} HS •{" "}
                                 {item.sheet.scoreCount} điểm
+                              </div>
+                              <div className="mt-1 flex flex-wrap gap-1.5 text-[11px]">
+                                <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-semibold">
+                                  {item.formatLabel}
+                                </span>
+                                {item.canRoundtrip && (
+                                  <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 font-semibold">
+                                    Nạp ngược CSDL OK
+                                  </span>
+                                )}
                               </div>
                             </td>
                             <td className="p-2.5">

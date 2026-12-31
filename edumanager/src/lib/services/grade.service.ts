@@ -26,10 +26,12 @@ export interface GradeData {
   gk?: GradeCellValue;
   ck?: GradeCellValue;
   average?: GradeCellValue;
+  officialAverage?: GradeCellValue;
+  isComplete?: boolean;
   comment?: string;
   classhubSyncedAt?: string;
   classhubSyncStatus?: "pending" | "synced" | "error";
-  updatedAt?: any;
+  updatedAt?: unknown;
 }
 
 const COLLECTION_NAME = "grades";

@@ -14,6 +14,7 @@ export interface ParsedCsdlStudentRow {
   fullName: string;
   dob: string;
   gender: StudentGender;
+  className?: string;
   tx1: GradeCellValue;
   tx2: GradeCellValue;
   tx3: GradeCellValue;
@@ -26,6 +27,25 @@ export interface ParsedCsdlStudentRow {
   cnAvg: GradeCellValue;
   comment: string;
   invalidCells: string[];
+}
+
+export interface CsdlParsedColumnMap {
+  headerRow: number; // 0-based
+  subHeaderRow: number | null; // 0-based
+  dataStartRow: number; // 0-based
+  sttCol: number;
+  codeCol: number;
+  nameCol: number;
+  dobCol: number;
+  genderCol: number;
+  classCol: number;
+  txCols: number[];
+  gkCol: number;
+  ckCol: number;
+  hk1Col: number;
+  hk2Col: number;
+  cnCol: number;
+  commentCol: number;
 }
 
 export interface ParsedCsdlInvalidCell {
@@ -46,6 +66,9 @@ export interface ParsedCsdlSheet {
   governingBody: string;
   schoolName: string;
   hasGradeColumns: boolean;
+  hasClassColumn: boolean;
+  detectedClassNames: string[];
+  columnMap: CsdlParsedColumnMap;
   txColumnCount: number;
   detectedGradeMode: GradeMode;
   students: ParsedCsdlStudentRow[];
@@ -107,6 +130,7 @@ export interface RosterHealthSummary {
 interface RawCell {
   v: unknown;
   w?: string;
+  t?: string;
 }
 
 export function normalizeDisplayName(str: string): string {
@@ -288,8 +312,8 @@ function extractSheetGrid(ws: XLSX.WorkSheet): RawCell[][] {
   const ref = ws["!ref"];
   if (!ref) return [];
   const range = XLSX.utils.decode_range(ref);
-  const maxRow = Math.min(range.e.r, 500);
-  const maxCol = Math.min(range.e.c, 40);
+  const maxRow = Math.min(range.e.r, 3000);
+  const maxCol = Math.min(range.e.c, 45);
   const rows: RawCell[][] = [];
 
   for (let r = 0; r <= maxRow; r++) {
@@ -297,7 +321,7 @@ function extractSheetGrid(ws: XLSX.WorkSheet): RawCell[][] {
     for (let c = 0; c <= maxCol; c++) {
       const addr = XLSX.utils.encode_cell({ r, c });
       const cell = ws[addr] as XLSX.CellObject | undefined;
-      row.push(cell ? { v: cell.v, w: cell.w } : { v: null, w: undefined });
+      row.push(cell ? { v: cell.v, w: cell.w, t: cell.t } : { v: null, w: undefined, t: undefined });
     }
     rows.push(row);
   }
@@ -496,7 +520,9 @@ export function parseCsdlExcelWorkbook(
     let nameCol = -1;
     let dobCol = -1;
     let genderCol = -1;
+    let classCol = -1;
     let txStartCol = -1;
+    const explicitTxCols = new Map<number, number>(); // TX index (1..5) -> col index
     let gkCol = -1;
     let ckCol = -1;
     let hk1Col = -1;
@@ -531,23 +557,44 @@ export function parseCsdlExcelWorkbook(
           genderCol = c;
         }
         if (
+          classCol === -1 &&
+          r >= headerRowIdx &&
+          (key === "lớp" ||
+            key === "tênlớp" ||
+            key === "lớphọc" ||
+            key === "mãlớp" ||
+            key === "class" ||
+            key === "classname")
+        ) {
+          classCol = c;
+        }
+        const txNumMatch = key.match(/^(?:đđgtx|đgtx|tx|thườngxuyên)([1-5])$/);
+        if (txNumMatch) {
+          const txNum = Number(txNumMatch[1]);
+          if (!explicitTxCols.has(txNum)) {
+            explicitTxCols.set(txNum, c);
+          }
+          if (txStartCol === -1) txStartCol = c;
+        }
+        if (
           txStartCol === -1 &&
           (key.includes("đđgtx") ||
+            key.includes("đgtx") ||
             key.includes("thườngxuyên") ||
             key === "tx1")
         ) {
           txStartCol = c;
         }
-        if (gkCol === -1 && (key.includes("đđggk") || key.includes("giữak"))) {
+        if (gkCol === -1 && (key.includes("đđggk") || key.includes("đgk") || key.includes("giữak") || key === "gk")) {
           gkCol = c;
         }
-        if (ckCol === -1 && (key.includes("đđgck") || key.includes("cuốik"))) {
+        if (ckCol === -1 && (key.includes("đđgck") || key.includes("đck") || key.includes("cuốik") || key === "ck")) {
           ckCol = c;
         }
-        if (hk1Col === -1 && (key.includes("đtbmhk1") || key.includes("tbmhk1") || key.includes("hk1"))) {
+        if (hk1Col === -1 && (key.includes("đtbmhk1") || key.includes("tbmhk1") || key === "tbhk1" || key === "hk1")) {
           hk1Col = c;
         }
-        if (hk2Col === -1 && (key.includes("đtbmhk2") || key.includes("tbmhk2") || key.includes("hk2"))) {
+        if (hk2Col === -1 && (key.includes("đtbmhk2") || key.includes("tbmhk2") || key === "tbhk2" || key === "hk2")) {
           hk2Col = c;
         }
         if (cnCol === -1 && (key.includes("đtbmcn") || key.includes("tbmcn") || key.includes("cảnăm"))) {
@@ -583,13 +630,18 @@ export function parseCsdlExcelWorkbook(
       }
     }
 
-    if (!hasSubHeaderRow && txStartCol !== -1) {
+    if (!hasSubHeaderRow && explicitTxCols.size >= 2) {
+      for (let txIdx = 1; txIdx <= 5; txIdx++) {
+        const colIdx = explicitTxCols.get(txIdx);
+        if (colIdx !== undefined) txCols.push(colIdx);
+      }
+    } else if (!hasSubHeaderRow && txStartCol !== -1) {
       const txEnd =
         gkCol !== -1
           ? Math.min(gkCol - 1, txStartCol + 4)
           : Math.min(grid[headerRowIdx].length - 1, txStartCol + 4);
       for (let c = txStartCol; c <= txEnd; c++) {
-        if (c !== nameCol && c !== codeCol && c !== dobCol && c !== genderCol) {
+        if (c !== nameCol && c !== codeCol && c !== dobCol && c !== genderCol && c !== classCol) {
           txCols.push(c);
         }
       }
@@ -618,6 +670,7 @@ export function parseCsdlExcelWorkbook(
     const students: ParsedCsdlStudentRow[] = [];
     const seenNames = new Map<string, string>();
     const duplicateNameSet = new Set<string>();
+    const detectedClassSet = new Set<string>();
     const invalidCells: ParsedCsdlInvalidCell[] = [];
     let scoreCount = 0;
 
@@ -635,6 +688,11 @@ export function parseCsdlExcelWorkbook(
       const dobCell = dobCol >= 0 ? row[dobCol] : undefined;
       const dob = dobCell ? normalizeDobToVi(dobCell.v, dobCell.w) : "";
       const gender = genderCol >= 0 ? normalizeGender(row[genderCol]?.v ?? row[genderCol]?.w) : "";
+      const rawRowClass = classCol >= 0 ? cellText(row[classCol]) : "";
+      const rowClassName = rawRowClass
+        ? rawRowClass.replace(/^lớp\s*[:\-]?\s*/i, "").trim().toUpperCase()
+        : "";
+      if (rowClassName) detectedClassSet.add(rowClassName);
 
       const normNameKey = normalizeViNameForMatch(fullName);
       if (seenNames.has(normNameKey)) {
@@ -647,6 +705,17 @@ export function parseCsdlExcelWorkbook(
       const parseField = (colIdx: number, fieldLabel: string): GradeCellValue => {
         if (colIdx < 0) return null;
         const cell = row[colIdx];
+        if (cell?.t === "e") {
+          const msg = `Lỗi công thức Excel (${cell.w || cell.v || "#ERR"})`;
+          rowInvalidCells.push(`${fieldLabel}: ${msg}`);
+          invalidCells.push({
+            rowIndex: r + 1,
+            fullName,
+            field: fieldLabel,
+            message: msg,
+          });
+          return null;
+        }
         const rawVal = cell?.v !== undefined && cell?.v !== null ? cell.v : cell?.w;
         const parsed = parseGradeCellInput(rawVal, detectedGradeMode);
         if (!parsed.ok) {
@@ -685,6 +754,7 @@ export function parseCsdlExcelWorkbook(
         fullName,
         dob,
         gender,
+        ...(rowClassName ? { className: rowClassName } : {}),
         tx1,
         tx2,
         tx3,
@@ -702,6 +772,10 @@ export function parseCsdlExcelWorkbook(
 
     if (students.length === 0) continue;
 
+    if (detectedClassSet.size === 0 && meta.className) {
+      detectedClassSet.add(meta.className);
+    }
+
     parsedSheets.push({
       sheetName,
       fileName,
@@ -713,6 +787,26 @@ export function parseCsdlExcelWorkbook(
       governingBody: meta.governingBody,
       schoolName: meta.schoolName,
       hasGradeColumns,
+      hasClassColumn: classCol >= 0,
+      detectedClassNames: Array.from(detectedClassSet),
+      columnMap: {
+        headerRow: headerRowIdx,
+        subHeaderRow: hasSubHeaderRow ? headerRowIdx + 1 : null,
+        dataStartRow,
+        sttCol,
+        codeCol,
+        nameCol,
+        dobCol,
+        genderCol,
+        classCol,
+        txCols,
+        gkCol,
+        ckCol,
+        hk1Col,
+        hk2Col,
+        cnCol,
+        commentCol,
+      },
       txColumnCount: txCols.length,
       detectedGradeMode,
       students,

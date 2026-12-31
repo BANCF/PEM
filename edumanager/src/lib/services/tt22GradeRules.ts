@@ -23,10 +23,26 @@ export interface GradeEntryFields {
 
 export interface SemesterComputationResult {
   value: GradeCellValue;
+  provisionalValue: GradeCellValue;
+  officialValue: GradeCellValue;
   isComplete: boolean;
+  isProvisional: boolean;
   txCount: number;
   minTxRequired: number;
   missingParts: string[];
+}
+
+export interface YearComputationResult {
+  value: GradeCellValue;
+  provisionalValue: GradeCellValue;
+  officialValue: GradeCellValue;
+  isComplete: boolean;
+  isProvisional: boolean;
+}
+
+export interface TT22ClassificationOptions {
+  expectedScoredCount?: number;
+  expectedCommentCount?: number;
 }
 
 export interface TT22ClassificationResult {
@@ -34,6 +50,9 @@ export interface TT22ClassificationResult {
   scoreAvg: number | null;
   scoredCount: number;
   commentCount: number;
+  expectedScoredCount: number;
+  expectedCommentCount: number;
+  missingSubjects: string[];
   ge8: number;
   ge65: number;
   ge5: number;
@@ -42,6 +61,48 @@ export interface TT22ClassificationResult {
   lt35: number;
   commentDat: number;
   commentChuaDat: number;
+}
+
+/**
+ * Làm tròn 1 chữ số thập phân theo quy tắc nửa-lên (half-up) bằng số học nguyên,
+ * tránh sai số dấu phẩy động IEEE-754 (VD: 30.9 / 6 = 5.1499999999999995 -> 5.2).
+ */
+export function roundHalfUp1FromScaled(
+  sumTimes100: number,
+  denominator: number
+): number {
+  if (
+    !Number.isFinite(sumTimes100) ||
+    !Number.isFinite(denominator) ||
+    denominator <= 0
+  ) {
+    return 0;
+  }
+  if (sumTimes100 <= 0) return 0;
+  const num100 = Math.round(sumTimes100);
+  const den100 = Math.round(denominator * 100);
+  if (den100 <= 0) return 0;
+  const tenths = Math.floor((20 * num100 + den100) / (2 * den100));
+  return tenths / 10;
+}
+
+export function roundHalfUp1(numerator: number, denominator = 1): number {
+  if (
+    !Number.isFinite(numerator) ||
+    !Number.isFinite(denominator) ||
+    denominator <= 0
+  ) {
+    return 0;
+  }
+  if (numerator <= 0) return 0;
+  return roundHalfUp1FromScaled(Math.round(numerator * 100), denominator);
+}
+
+export function roundHalfUp2(value: number): number {
+  if (!Number.isFinite(value) || value <= 0) return 0;
+  const scaled10000 = Math.round(value * 10000);
+  const hundredths = Math.floor((2 * scaled10000 + 100) / 200);
+  return hundredths / 100;
 }
 
 export interface SubjectStatsResult {
@@ -182,7 +243,7 @@ export function parseGradeCellInput(
     if (raw < 0 || raw > 10) {
       return { ok: false, error: `Điểm ${raw} nằm ngoài khoảng 0–10` };
     }
-    return { ok: true, value: Math.round(raw * 100) / 100 };
+    return { ok: true, value: roundHalfUp2(raw) };
   }
 
   const trimmed = String(raw).normalize("NFC").trim();
@@ -228,7 +289,7 @@ export function parseGradeCellInput(
     return { ok: false, error: `Điểm "${trimmed}" nằm ngoài khoảng 0–10` };
   }
 
-  return { ok: true, value: Math.round(num * 100) / 100 };
+  return { ok: true, value: roundHalfUp2(num) };
 }
 
 export function formatGradeCellDisplay(val: GradeCellValue | undefined): string {
@@ -276,21 +337,33 @@ export function computeSemesterResult(
     if (allTokens.length === 0) {
       return {
         value: null,
+        provisionalValue: null,
+        officialValue: null,
         isComplete: false,
+        isProvisional: false,
         txCount: 0,
         minTxRequired,
         missingParts,
       };
     }
 
-    const value: GradeCellValue = allTokens.includes("CĐ") ? "CĐ" : "Đ";
+    const provisionalValue: GradeCellValue = allExempt
+      ? "M"
+      : allTokens.includes("CĐ")
+      ? "CĐ"
+      : "Đ";
     const isComplete =
       allExempt ||
       (txComments.length >= minTxRequired && gk !== null && ck !== null);
+    const officialValue: GradeCellValue = isComplete ? provisionalValue : null;
+    const isProvisional = provisionalValue !== null && !isComplete;
 
     return {
-      value,
+      value: provisionalValue,
+      provisionalValue,
+      officialValue,
       isComplete,
+      isProvisional,
       txCount: txComments.length,
       minTxRequired,
       missingParts,
@@ -312,32 +385,41 @@ export function computeSemesterResult(
   if (txNums.length === 0 && gkNum === null && ckNum === null) {
     return {
       value: null,
+      provisionalValue: null,
+      officialValue: null,
       isComplete: false,
+      isProvisional: false,
       txCount: 0,
       minTxRequired,
       missingParts,
     };
   }
 
-  let total = txNums.reduce((acc, n) => acc + n, 0);
+  let sum100 = txNums.reduce((acc, n) => acc + Math.round(n * 100), 0);
   let divisor = txNums.length;
 
   if (gkNum !== null) {
-    total += gkNum * 2;
+    sum100 += Math.round(gkNum * 100) * 2;
     divisor += 2;
   }
   if (ckNum !== null) {
-    total += ckNum * 3;
+    sum100 += Math.round(ckNum * 100) * 3;
     divisor += 3;
   }
 
-  const avg = divisor > 0 ? Math.round((total / divisor) * 10) / 10 : null;
+  const provisionalValue =
+    divisor > 0 ? roundHalfUp1FromScaled(sum100, divisor) : null;
   const isComplete =
     txNums.length >= minTxRequired && gkNum !== null && ckNum !== null;
+  const officialValue = isComplete ? provisionalValue : null;
+  const isProvisional = provisionalValue !== null && !isComplete;
 
   return {
-    value: avg,
+    value: provisionalValue,
+    provisionalValue,
+    officialValue,
     isComplete,
+    isProvisional,
     txCount: txNums.length,
     minTxRequired,
     missingParts,
@@ -360,37 +442,132 @@ export function computeYearResult(
   }
 
   if (isNumericGrade(hk1) && isNumericGrade(hk2)) {
-    return Math.round(((hk1 + hk2 * 2) / 3) * 10) / 10;
+    return roundHalfUp1FromScaled(
+      Math.round(hk1 * 100) + Math.round(hk2 * 100) * 2,
+      3
+    );
   }
   return null;
+}
+
+function unwrapSemesterInput(
+  input: SemesterComputationResult | GradeCellValue | undefined
+): {
+  provisional: GradeCellValue;
+  official: GradeCellValue;
+  isComplete: boolean;
+} {
+  if (input && typeof input === "object" && "officialValue" in input) {
+    return {
+      provisional: input.provisionalValue,
+      official: input.officialValue,
+      isComplete: input.isComplete,
+    };
+  }
+  const v = input ?? null;
+  return {
+    provisional: v,
+    official: v,
+    isComplete: v !== null && v !== undefined,
+  };
+}
+
+/**
+ * Tính ĐTBmcn chi tiết: tách rõ giá trị tạm tính và giá trị chính thức (chỉ chốt khi HK1 và HK2 đã đủ cột).
+ */
+export function computeYearResultDetailed(
+  hk1Input: SemesterComputationResult | GradeCellValue | undefined,
+  hk2Input: SemesterComputationResult | GradeCellValue | undefined,
+  mode: GradeMode
+): YearComputationResult {
+  const h1 = unwrapSemesterInput(hk1Input);
+  const h2 = unwrapSemesterInput(hk2Input);
+
+  if (mode === "comment") {
+    const provisionalValue = computeYearResult(
+      h1.provisional,
+      h2.provisional,
+      "comment"
+    );
+    const officialValue = h2.isComplete
+      ? computeYearResult(h1.official ?? h1.provisional, h2.official, "comment")
+      : null;
+    const isComplete = officialValue !== null;
+    return {
+      value: provisionalValue,
+      provisionalValue,
+      officialValue,
+      isComplete,
+      isProvisional: provisionalValue !== null && !isComplete,
+    };
+  }
+
+  const provisionalValue = computeYearResult(
+    h1.provisional,
+    h2.provisional,
+    "score"
+  );
+  const officialValue =
+    h1.official !== null && h2.official !== null
+      ? computeYearResult(h1.official, h2.official, "score")
+      : null;
+  const isComplete = officialValue !== null;
+  return {
+    value: provisionalValue,
+    provisionalValue,
+    officialValue,
+    isComplete,
+    isProvisional: provisionalValue !== null && !isComplete,
+  };
 }
 
 /**
  * Xếp loại kết quả học tập của học sinh theo Thông tư 22/2021 Điều 9 khoản 2.
  */
 export function classifyStudentTT22(
-  items: Array<{ subject: string; mode: GradeMode; value: GradeCellValue }>
+  items: Array<{ subject: string; mode: GradeMode; value: GradeCellValue }>,
+  options?: TT22ClassificationOptions
 ): TT22ClassificationResult {
   const numericValues: number[] = [];
+  const missingSubjects: string[] = [];
   let commentDat = 0;
   let commentChuaDat = 0;
   let commentCount = 0;
+  let itemScoredTotal = 0;
+  let itemCommentTotal = 0;
 
   for (const item of items) {
     if (item.mode === "comment") {
+      itemCommentTotal++;
       if (item.value === "Đ" || item.value === "M") {
         commentDat++;
         commentCount++;
       } else if (item.value === "CĐ") {
         commentChuaDat++;
         commentCount++;
+      } else {
+        missingSubjects.push(item.subject);
       }
-    } else if (isNumericGrade(item.value)) {
-      numericValues.push(item.value);
+    } else {
+      itemScoredTotal++;
+      if (isNumericGrade(item.value)) {
+        numericValues.push(item.value);
+      } else {
+        missingSubjects.push(item.subject);
+      }
     }
   }
 
   const scoredCount = numericValues.length;
+  const expectedScoredCount = Math.max(
+    6,
+    options?.expectedScoredCount ?? itemScoredTotal
+  );
+  const expectedCommentCount = Math.max(
+    0,
+    options?.expectedCommentCount ?? itemCommentTotal
+  );
+
   const ge8 = numericValues.filter((v) => v >= 8.0).length;
   const ge65 = numericValues.filter((v) => v >= 6.5).length;
   const ge5 = numericValues.filter((v) => v >= 5.0).length;
@@ -400,9 +577,10 @@ export function classifyStudentTT22(
 
   const scoreAvg =
     scoredCount > 0
-      ? Math.round(
-          (numericValues.reduce((sum, n) => sum + n, 0) / scoredCount) * 10
-        ) / 10
+      ? roundHalfUp1FromScaled(
+          numericValues.reduce((sum, n) => sum + Math.round(n * 100), 0),
+          scoredCount
+        )
       : null;
 
   let level: TT22AcademicLevel = "Chưa đủ điểm";
@@ -411,7 +589,10 @@ export function classifyStudentTT22(
     level = "Chưa đủ điểm";
   } else if (commentChuaDat >= 2 || lt35 > 0) {
     level = "Chưa đạt";
-  } else if (scoredCount < 6) {
+  } else if (
+    scoredCount < expectedScoredCount ||
+    commentCount < expectedCommentCount
+  ) {
     level = "Chưa đủ điểm";
   } else if (commentChuaDat === 0 && lt65 === 0 && ge8 >= 6) {
     level = "Tốt";
@@ -428,6 +609,9 @@ export function classifyStudentTT22(
     scoreAvg,
     scoredCount,
     commentCount,
+    expectedScoredCount,
+    expectedCommentCount,
+    missingSubjects,
     ge8,
     ge65,
     ge5,
@@ -476,9 +660,10 @@ export function computeSubjectStats(
 
   const average =
     numericVals.length > 0
-      ? Math.round(
-          (numericVals.reduce((s, n) => s + n, 0) / numericVals.length) * 10
-        ) / 10
+      ? roundHalfUp1FromScaled(
+          numericVals.reduce((s, n) => s + Math.round(n * 100), 0),
+          numericVals.length
+        )
       : null;
 
   return {

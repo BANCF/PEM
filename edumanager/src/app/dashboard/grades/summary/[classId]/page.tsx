@@ -9,9 +9,11 @@ import { assignmentService } from "@/lib/services/assignment.service";
 import { useAuth } from "@/contexts/AuthContext";
 import {
   classifyStudentTT22,
-  computeYearResult,
+  computeSemesterResult,
+  computeYearResultDetailed,
   detectSubjectGradeMode,
   formatGradeCellDisplay,
+  getRecommendedTxCount,
   type GradeCellValue,
   type GradeMode,
   type TT22AcademicLevel,
@@ -105,6 +107,12 @@ export default function HomeroomGradeSummaryPage({
         > = {};
         const subjectSet = new Set<string>();
 
+        assigns.forEach((a) => {
+          if (a.role === "GVBM" && a.subject?.trim()) {
+            subjectSet.add(a.subject.trim());
+          }
+        });
+
         stds.forEach((std) => {
           gradeMap[std.id!] = {};
         });
@@ -161,20 +169,99 @@ export default function HomeroomGradeSummaryPage({
     return map;
   }, [subjects, grades]);
 
-  const getSubjectAverage = useCallback(
-    (studentId: string, subject: string, mode: 1 | 2 | 3): GradeCellValue => {
+  const getSubjectResult = useCallback(
+    (
+      studentId: string,
+      subject: string,
+      mode: 1 | 2 | 3
+    ): {
+      official: GradeCellValue;
+      provisional: GradeCellValue;
+      isProvisional: boolean;
+      missingParts: string[];
+    } => {
       const subjGrades = grades[studentId]?.[subject];
-      if (!subjGrades) return null;
+      if (!subjGrades) {
+        return {
+          official: null,
+          provisional: null,
+          isProvisional: false,
+          missingParts: [],
+        };
+      }
 
-      if (mode === 1) return subjGrades[1]?.average ?? null;
-      if (mode === 2) return subjGrades[2]?.average ?? null;
+      const gradeMode = subjectModes[subject] || "score";
+      const minTx = getRecommendedTxCount(subject);
 
-      const hk1 = subjGrades[1]?.average ?? null;
-      const hk2 = subjGrades[2]?.average ?? null;
-      return computeYearResult(hk1, hk2, subjectModes[subject] || "score");
+      const evalSem = (g?: GradeData) => {
+        if (!g) {
+          return {
+            official: null as GradeCellValue,
+            provisional: null as GradeCellValue,
+            isProvisional: false,
+            missingParts: [] as string[],
+          };
+        }
+        const hasComp = [g.tx1, g.tx2, g.tx3, g.tx4, g.tx5, g.gk, g.ck].some(
+          (v) => v != null && String(v) !== ""
+        );
+        if (!hasComp && g.average != null) {
+          return {
+            official: g.officialAverage ?? g.average,
+            provisional: g.average,
+            isProvisional: false,
+            missingParts: [] as string[],
+          };
+        }
+        const res = computeSemesterResult(g, gradeMode, minTx);
+        return {
+          official: res.officialValue,
+          provisional: res.provisionalValue,
+          isProvisional: res.isProvisional,
+          missingParts: res.missingParts,
+        };
+      };
+
+      if (mode === 1) return evalSem(subjGrades[1]);
+      if (mode === 2) return evalSem(subjGrades[2]);
+
+      const h1 = evalSem(subjGrades[1]);
+      const h2 = evalSem(subjGrades[2]);
+      const year = computeYearResultDetailed(
+        h1.official ?? h1.provisional,
+        h2.official ?? h2.provisional,
+        gradeMode
+      );
+      const official =
+        h1.official !== null && h2.official !== null
+          ? year.officialValue
+          : null;
+      return {
+        official,
+        provisional: year.provisionalValue,
+        isProvisional: year.provisionalValue !== null && official === null,
+        missingParts: [...h1.missingParts, ...h2.missingParts],
+      };
     },
     [grades, subjectModes]
   );
+
+  const getSubjectAverage = useCallback(
+    (studentId: string, subject: string, mode: 1 | 2 | 3): GradeCellValue => {
+      return getSubjectResult(studentId, subject, mode).official;
+    },
+    [getSubjectResult]
+  );
+
+  const expectedCounts = useMemo(() => {
+    let expectedScoredCount = 0;
+    let expectedCommentCount = 0;
+    subjects.forEach((s) => {
+      if ((subjectModes[s] || "score") === "comment") expectedCommentCount++;
+      else expectedScoredCount++;
+    });
+    return { expectedScoredCount, expectedCommentCount };
+  }, [subjects, subjectModes]);
 
   const studentClassifications = useMemo(() => {
     const map: Record<string, ReturnType<typeof classifyStudentTT22>> = {};
@@ -185,10 +272,10 @@ export default function HomeroomGradeSummaryPage({
         mode: subjectModes[subj] || "score",
         value: getSubjectAverage(sid, subj, viewMode),
       }));
-      map[sid] = classifyStudentTT22(items);
+      map[sid] = classifyStudentTT22(items, expectedCounts);
     });
     return map;
-  }, [students, subjects, subjectModes, viewMode, getSubjectAverage]);
+  }, [students, subjects, subjectModes, viewMode, getSubjectAverage, expectedCounts]);
 
   const levelSummary = useMemo(() => {
     const counts: Record<TT22AcademicLevel, number> = {
@@ -480,7 +567,7 @@ export default function HomeroomGradeSummaryPage({
                         </td>
 
                         {subjects.map((subj) => {
-                          const avg = getSubjectAverage(
+                          const cellRes = getSubjectResult(
                             student.id!,
                             subj,
                             viewMode
@@ -491,19 +578,33 @@ export default function HomeroomGradeSummaryPage({
                               key={subj}
                               className="p-3 text-center border-r border-slate-100"
                             >
-                              <span
-                                className={`font-bold ${
-                                  avg == null
-                                    ? "text-slate-300"
-                                    : isComment && avg === "CĐ"
-                                    ? "text-red-700 bg-red-100 px-2 py-0.5 rounded"
-                                    : isComment && (avg === "Đ" || avg === "M")
-                                    ? "text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded"
-                                    : "text-slate-700"
-                                }`}
-                              >
-                                {formatGradeCellDisplay(avg) || "-"}
-                              </span>
+                              {cellRes.official !== null ? (
+                                <span
+                                  className={`font-bold ${
+                                    isComment && cellRes.official === "CĐ"
+                                      ? "text-red-700 bg-red-100 px-2 py-0.5 rounded"
+                                      : isComment &&
+                                        (cellRes.official === "Đ" ||
+                                          cellRes.official === "M")
+                                      ? "text-emerald-700 bg-emerald-50 px-2 py-0.5 rounded"
+                                      : "text-slate-700"
+                                  }`}
+                                >
+                                  {formatGradeCellDisplay(cellRes.official)}
+                                </span>
+                              ) : cellRes.isProvisional ? (
+                                <span
+                                  className="text-xs italic font-semibold text-amber-700"
+                                  title={`Điểm tạm tính — chưa chốt CSDL (${cellRes.missingParts.join(", ") || "chưa đủ cột"})`}
+                                >
+                                  {formatGradeCellDisplay(cellRes.provisional)}
+                                  <sup className="text-[9px] not-italic font-bold ml-0.5">
+                                    tạm
+                                  </sup>
+                                </span>
+                              ) : (
+                                <span className="font-bold text-slate-300">-</span>
+                              )}
                             </td>
                           );
                         })}
@@ -517,9 +618,21 @@ export default function HomeroomGradeSummaryPage({
                         <td className="p-3 text-center bg-slate-50 group-hover:bg-blue-100 transition-colors">
                           <span
                             className={`inline-block px-2.5 py-1 rounded-full border font-bold text-xs ${LEVEL_BADGE_CLASS[level]}`}
+                            title={
+                              clsRes?.missingSubjects?.length
+                                ? `Chưa đủ cột chốt ở ${clsRes.missingSubjects.length} môn: ${clsRes.missingSubjects.join(", ")}`
+                                : undefined
+                            }
                           >
                             {level}
                           </span>
+                          {level === "Chưa đủ điểm" &&
+                            clsRes?.missingSubjects &&
+                            clsRes.missingSubjects.length > 0 && (
+                              <div className="text-[10px] text-slate-500 mt-0.5">
+                                Thiếu {clsRes.missingSubjects.length} môn
+                              </div>
+                            )}
                         </td>
                       </tr>
                     );
@@ -578,6 +691,16 @@ export default function HomeroomGradeSummaryPage({
                     const gHK1 = subjGrades[1];
                     const gHK2 = subjGrades[2];
                     const activeG = viewMode === 1 ? gHK1 : gHK2;
+                    const hk1Val = getSubjectAverage(
+                      selectedStudent.id!,
+                      subj,
+                      1
+                    );
+                    const hk2Val = getSubjectAverage(
+                      selectedStudent.id!,
+                      subj,
+                      2
+                    );
                     const yearVal = getSubjectAverage(
                       selectedStudent.id!,
                       subj,
@@ -594,11 +717,11 @@ export default function HomeroomGradeSummaryPage({
                           <div className="flex gap-4 text-sm font-semibold">
                             <span className="text-slate-600">
                               HK1:{" "}
-                              {formatGradeCellDisplay(gHK1?.average) || "-"}
+                              {formatGradeCellDisplay(hk1Val) || "-"}
                             </span>
                             <span className="text-slate-600">
                               HK2:{" "}
-                              {formatGradeCellDisplay(gHK2?.average) || "-"}
+                              {formatGradeCellDisplay(hk2Val) || "-"}
                             </span>
                             <span className="text-blue-700">
                               Cả năm: {formatGradeCellDisplay(yearVal) || "-"}

@@ -10,7 +10,7 @@ import { normalizeDobToVi, normalizeGender } from "@/lib/services/csdlGradeExcel
 import {
   computeSemesterResult,
   computeSubjectStats,
-  computeYearResult,
+  computeYearResultDetailed,
   detectSubjectGradeMode,
   formatGradeCellDisplay,
   getRecommendedTxCount,
@@ -265,10 +265,35 @@ function PrintGradebookContent() {
           </thead>
           <tbody>
             {students.map((std, idx) => {
+              const g1 = gradeMap[std.id!]?.[1];
+              const g2 = gradeMap[std.id!]?.[2];
               const g = gradeMap[std.id!]?.[semester];
-              const hk1 = gradeMap[std.id!]?.[1]?.average ?? null;
-              const hk2 = gradeMap[std.id!]?.[2]?.average ?? null;
-              const cn = computeYearResult(hk1, hk2, gradeMode);
+              const minTx = getRecommendedTxCount(subject);
+              const hk1Res = g1 ? computeSemesterResult(g1, gradeMode, minTx) : null;
+              const hk2Res = g2 ? computeSemesterResult(g2, gradeMode, minTx) : null;
+              const hk1HasComp = Boolean(
+                g1 &&
+                  [g1.tx1, g1.tx2, g1.tx3, g1.tx4, g1.tx5, g1.gk, g1.ck].some(
+                    (v) => v != null && String(v) !== ""
+                  )
+              );
+              const hk2HasComp = Boolean(
+                g2 &&
+                  [g2.tx1, g2.tx2, g2.tx3, g2.tx4, g2.tx5, g2.gk, g2.ck].some(
+                    (v) => v != null && String(v) !== ""
+                  )
+              );
+              const hk1Official = hk1HasComp
+                ? hk1Res?.officialValue ?? null
+                : g1?.officialAverage ?? g1?.average ?? null;
+              const hk2Official = hk2HasComp
+                ? hk2Res?.officialValue ?? null
+                : g2?.officialAverage ?? g2?.average ?? null;
+              const cn = computeYearResultDetailed(
+                hk1HasComp && hk1Res ? hk1Res : hk1Official,
+                hk2HasComp && hk2Res ? hk2Res : hk2Official,
+                gradeMode
+              ).officialValue;
               return (
                 <tr key={std.id} className="h-[22px]">
                   <td className="border border-black text-center p-1">{idx + 1}</td>
@@ -296,10 +321,10 @@ function PrintGradebookContent() {
                     {formatGradeCellDisplay(g?.ck)}
                   </td>
                   <td className="border border-black text-center p-1 font-bold">
-                    {formatGradeCellDisplay(hk1)}
+                    {formatGradeCellDisplay(hk1Official)}
                   </td>
                   <td className="border border-black text-center p-1 font-bold">
-                    {formatGradeCellDisplay(hk2)}
+                    {formatGradeCellDisplay(hk2Official)}
                   </td>
                   <td className="border border-black text-center p-1 font-bold">
                     {formatGradeCellDisplay(cn)}

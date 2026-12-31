@@ -1,5 +1,13 @@
 import ExcelJS from "exceljs";
-import type { GradeCellValue, TT22AcademicLevel } from "./tt22GradeRules";
+import {
+  computeSemesterResult,
+  computeYearResult,
+  detectSubjectGradeMode,
+  getRecommendedTxCount,
+  type GradeCellValue,
+  type GradeMode,
+  type TT22AcademicLevel,
+} from "./tt22GradeRules";
 
 export interface CsdlGradebookRowExport {
   studentCode: string;
@@ -28,6 +36,10 @@ export interface CsdlGradebookSheetExport {
   teacherName: string;
   academicYear: string;
   semester: 1 | 2;
+  gradeMode?: GradeMode;
+  minTxRequired?: number;
+  onlyOfficialAverage?: boolean;
+  includeFormulas?: boolean;
   includeCommentCol?: boolean;
   hideUnusedTxCols?: boolean;
   visibleTxCount?: number;
@@ -97,6 +109,38 @@ function toExcelCellValue(val: GradeCellValue | undefined): string | number | nu
   return s || null;
 }
 
+function buildSemesterAverageFormula(
+  excelRowNum: number,
+  mode: GradeMode,
+  minTx: number
+): string {
+  const r = excelRowNum;
+  if (mode === "comment") {
+    return `IF(COUNTA(F${r}:L${r})=0,"",IF(COUNTIF(F${r}:L${r},"M")=COUNTA(F${r}:L${r}),"M",IF(AND(COUNTA(F${r}:J${r})>=${minTx},K${r}<>"",L${r}<>""),IF(COUNTIF(F${r}:L${r},"CĐ")>0,"CĐ","Đ"),"")))`;
+  }
+  return `IF(AND(COUNT(F${r}:J${r})>=${minTx},ISNUMBER(K${r}),ISNUMBER(L${r})),ROUND((SUM(F${r}:J${r})+K${r}*2+L${r}*3)/(COUNT(F${r}:J${r})+5),1),"")`;
+}
+
+function buildYearAverageFormula(excelRowNum: number, mode: GradeMode): string {
+  const r = excelRowNum;
+  if (mode === "comment") {
+    return `IF(N${r}<>"",N${r},"")`;
+  }
+  return `IF(AND(ISNUMBER(M${r}),ISNUMBER(N${r})),ROUND((M${r}+N${r}*2)/3,1),"")`;
+}
+
+function hasAnyComponentGrade(rowData: CsdlGradebookRowExport): boolean {
+  return [
+    rowData.tx1,
+    rowData.tx2,
+    rowData.tx3,
+    rowData.tx4,
+    rowData.tx5,
+    rowData.gk,
+    rowData.ck,
+  ].some((v) => v !== null && v !== undefined && String(v).trim() !== "");
+}
+
 export async function buildCsdlGradebookWorkbook(
   payload: CsdlGradebookExportRequest
 ): Promise<Buffer> {
@@ -106,6 +150,9 @@ export async function buildCsdlGradebookWorkbook(
 
   const usedNames = new Set<string>();
   const sheets = payload.sheets && payload.sheets.length > 0 ? payload.sheets : [];
+  if (sheets.some((s) => !s.isTemplate && s.includeFormulas !== false)) {
+    workbook.calcProperties.fullCalcOnLoad = true;
+  }
 
   for (const sheetReq of sheets) {
     const rawSheetName =
@@ -235,6 +282,10 @@ export async function buildCsdlGradebookWorkbook(
     // Dữ liệu học sinh từ Row 9
     let maxTxUsed = 0;
     const rows = sheetReq.rows || [];
+    const mode = sheetReq.gradeMode || detectSubjectGradeMode(sheetReq.subject);
+    const minTx = sheetReq.minTxRequired ?? getRecommendedTxCount(sheetReq.subject);
+    const onlyOfficial = sheetReq.onlyOfficialAverage !== false;
+    const useFormulas = !sheetReq.isTemplate && sheetReq.includeFormulas !== false;
 
     rows.forEach((rowData, idx) => {
       const excelRowNum = 9 + idx;
@@ -275,9 +326,62 @@ export async function buildCsdlGradebookWorkbook(
       row.getCell(10).value = sheetReq.isTemplate ? null : toExcelCellValue(rowData.tx5);
       row.getCell(11).value = sheetReq.isTemplate ? null : toExcelCellValue(rowData.gk);
       row.getCell(12).value = sheetReq.isTemplate ? null : toExcelCellValue(rowData.ck);
-      row.getCell(13).value = sheetReq.isTemplate ? null : toExcelCellValue(rowData.hk1Avg);
-      row.getCell(14).value = sheetReq.isTemplate ? null : toExcelCellValue(rowData.hk2Avg);
-      row.getCell(15).value = sheetReq.isTemplate ? null : toExcelCellValue(rowData.cnAvg);
+
+      const curComp = computeSemesterResult(rowData, mode, minTx);
+      const hasComp = hasAnyComponentGrade(rowData);
+      const curOutVal = hasComp
+        ? onlyOfficial
+          ? curComp.officialValue
+          : curComp.value
+        : sheetReq.semester === 1
+        ? rowData.hk1Avg ?? null
+        : rowData.hk2Avg ?? null;
+
+      const hk1Out: GradeCellValue =
+        sheetReq.semester === 1 ? curOutVal : rowData.hk1Avg ?? null;
+      const hk2Out: GradeCellValue =
+        sheetReq.semester === 2 ? curOutVal : rowData.hk2Avg ?? null;
+      const cnOut: GradeCellValue =
+        rowData.cnAvg !== undefined && rowData.cnAvg !== null && !hasComp
+          ? rowData.cnAvg
+          : computeYearResult(hk1Out, hk2Out, mode);
+
+      if (sheetReq.isTemplate) {
+        row.getCell(13).value = null;
+        row.getCell(14).value = null;
+        row.getCell(15).value = null;
+      } else {
+        const hk1Excel = toExcelCellValue(hk1Out);
+        const hk2Excel = toExcelCellValue(hk2Out);
+        const cnExcel = toExcelCellValue(cnOut);
+
+        if (useFormulas && sheetReq.semester === 1) {
+          row.getCell(13).value = {
+            formula: buildSemesterAverageFormula(excelRowNum, mode, minTx),
+            result: hk1Excel === null ? "" : hk1Excel,
+          };
+        } else {
+          row.getCell(13).value = hk1Excel;
+        }
+
+        if (useFormulas && sheetReq.semester === 2) {
+          row.getCell(14).value = {
+            formula: buildSemesterAverageFormula(excelRowNum, mode, minTx),
+            result: hk2Excel === null ? "" : hk2Excel,
+          };
+        } else {
+          row.getCell(14).value = hk2Excel;
+        }
+
+        if (useFormulas && (sheetReq.semester === 2 || (hk1Out !== null && hk2Out !== null))) {
+          row.getCell(15).value = {
+            formula: buildYearAverageFormula(excelRowNum, mode),
+            result: cnExcel === null ? "" : cnExcel,
+          };
+        } else {
+          row.getCell(15).value = cnExcel;
+        }
+      }
 
       if (includeComment) {
         row.getCell(16).value = sheetReq.isTemplate ? "" : String(rowData.comment || "");

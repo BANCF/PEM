@@ -18,6 +18,10 @@ import {
   type ParsedCsdlSheet,
   type StudentFieldDiff,
 } from "@/lib/services/csdlGradeExcel";
+import {
+  inspectCsdlExcelFile,
+  type CsdlWorkbookInspection,
+} from "@/lib/services/csdlExcelInspector";
 import { logAuditAction } from "@/lib/firebase/audit";
 import type { UserProfile } from "@/contexts/AuthContext";
 import {
@@ -63,6 +67,7 @@ export default function CsdlStudentSyncModal({
   onSuccess,
 }: CsdlStudentSyncModalProps) {
   const [fileName, setFileName] = useState("");
+  const [inspection, setInspection] = useState<CsdlWorkbookInspection | null>(null);
   const [sheets, setSheets] = useState<ParsedCsdlSheet[]>([]);
   const [selectedSheetIdx, setSelectedSheetIdx] = useState(0);
   const [parsing, setParsing] = useState(false);
@@ -100,11 +105,14 @@ export default function CsdlStudentSyncModal({
         const parsed = parseCsdlExcelWorkbook(buf, file.name);
         if (parsed.length === 0) {
           toast.error("Không tìm thấy danh sách học sinh hợp lệ trong file Excel.");
+          setInspection(null);
           setSheets([]);
           initSelectionForSheet(null);
           return;
         }
+        const inspected = await inspectCsdlExcelFile(buf, file.name);
         setFileName(file.name);
+        setInspection(inspected);
         setSheets(parsed);
 
         const targetUpper = classData.name.trim().toUpperCase();
@@ -129,16 +137,20 @@ export default function CsdlStudentSyncModal({
     let active = true;
     initialFile
       .arrayBuffer()
-      .then((buf) => {
+      .then(async (buf) => {
         if (!active) return;
         const parsed = parseCsdlExcelWorkbook(buf, initialFile.name);
         if (parsed.length === 0) {
           toast.error("Không tìm thấy danh sách học sinh hợp lệ trong file Excel.");
+          setInspection(null);
           setSheets([]);
           initSelectionForSheet(null);
           return;
         }
+        const inspected = await inspectCsdlExcelFile(buf, initialFile.name);
+        if (!active) return;
         setFileName(initialFile.name);
+        setInspection(inspected);
         setSheets(parsed);
         const targetUpper = classData.name.trim().toUpperCase();
         const matchedIdx = parsed.findIndex(
@@ -159,6 +171,7 @@ export default function CsdlStudentSyncModal({
 
   const handleCloseModal = () => {
     setSheets([]);
+    setInspection(null);
     setFileName("");
     setSelectedKeys(new Set());
     setManualBindings({});
@@ -167,11 +180,29 @@ export default function CsdlStudentSyncModal({
   };
 
   const activeSheet = sheets[selectedSheetIdx] || null;
+  const activeSheetInspection =
+    inspection?.sheets[selectedSheetIdx] || inspection?.sheets[0] || null;
+
+  const { activeSheetStudents, filteredByClassLabel } = useMemo(() => {
+    if (!activeSheet) {
+      return { activeSheetStudents: [], filteredByClassLabel: false };
+    }
+    if (activeSheet.hasClassColumn && activeSheet.detectedClassNames.length > 1) {
+      const targetClassUpper = classData.name.trim().toUpperCase();
+      const filtered = activeSheet.students.filter(
+        (st) => (st.className || "").trim().toUpperCase() === targetClassUpper
+      );
+      if (filtered.length > 0) {
+        return { activeSheetStudents: filtered, filteredByClassLabel: true };
+      }
+    }
+    return { activeSheetStudents: activeSheet.students, filteredByClassLabel: false };
+  }, [activeSheet, classData.name]);
 
   const basePlan = useMemo(() => {
     if (!activeSheet) return null;
-    return buildCsdlStudentSyncPlan(activeSheet.students, students);
-  }, [activeSheet, students]);
+    return buildCsdlStudentSyncPlan(activeSheetStudents, students);
+  }, [activeSheet, activeSheetStudents, students]);
 
   const studentById = useMemo(() => {
     const map = new Map<string, StudentData>();
@@ -445,11 +476,16 @@ export default function CsdlStudentSyncModal({
                 />
               </label>
               {fileName && (
-                <div className="text-sm">
+                <div className="text-sm flex flex-wrap items-center gap-2">
                   <span className="font-semibold text-slate-800 flex items-center gap-1.5">
                     <FileSpreadsheet size={15} className="text-emerald-600" />
                     {fileName}
                   </span>
+                  {activeSheetInspection && (
+                    <span className="text-xs px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-800 font-bold">
+                      {activeSheetInspection.formatLabel}
+                    </span>
+                  )}
                 </div>
               )}
             </div>
@@ -507,7 +543,15 @@ export default function CsdlStudentSyncModal({
 
           {!parsing && activeSheet && basePlan && (
             <>
-              {classMismatch && (
+              {filteredByClassLabel && (
+                <div className="bg-blue-50 border border-blue-200 text-blue-900 px-4 py-3 rounded-xl text-xs sm:text-sm">
+                  <strong>Đã tự lọc từ danh sách nhiều lớp:</strong> chỉ lấy{" "}
+                  <strong>{activeSheetStudents.length}</strong>/{activeSheet.students.length} học
+                  sinh thuộc lớp <strong>{classData.name}</strong> theo cột Lớp trong file.
+                </div>
+              )}
+
+              {!filteredByClassLabel && classMismatch && (
                 <div className="bg-amber-50 border border-amber-300 text-amber-900 px-4 py-3 rounded-xl text-sm flex items-start gap-2.5">
                   <AlertTriangle size={18} className="text-amber-600 shrink-0 mt-0.5" />
                   <div>

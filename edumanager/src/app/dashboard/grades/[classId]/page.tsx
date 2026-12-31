@@ -11,6 +11,7 @@ import EarlyEvaluationsTab from "@/components/classes/EarlyEvaluationsTab";
 import MidtermEvaluationsTab from "@/components/classes/MidtermEvaluationsTab";
 import CsdlStudentSyncModal from "@/components/grades/CsdlStudentSyncModal";
 import CsdlGradeImportModal from "@/components/grades/CsdlGradeImportModal";
+import CsdlTemplateRoundtripModal from "@/components/grades/CsdlTemplateRoundtripModal";
 import ClasshubGradeSyncScaffoldModal from "@/components/grades/ClasshubGradeSyncScaffoldModal";
 import { midtermEvaluationService } from "@/lib/services/midterm-evaluation.service";
 import {
@@ -19,10 +20,12 @@ import {
   summarizeRosterHealth,
   isOfficialMoetCode,
 } from "@/lib/services/csdlGradeExcel";
+import { validatePemGradebookForCsdl } from "@/lib/services/csdlExcelInspector";
+import { getCsdlTemplate } from "@/lib/services/csdlTemplateStore";
 import {
   computeSemesterResult,
   computeSubjectStats,
-  computeYearResult,
+  computeYearResultDetailed,
   detectSubjectGradeMode,
   formatGradeCellDisplay,
   getRecommendedTxCount,
@@ -49,6 +52,7 @@ import {
   AlertTriangle,
   Eye,
   EyeOff,
+  FileCheck2,
 } from "lucide-react";
 import toast from "react-hot-toast";
 import Link from "next/link";
@@ -142,6 +146,9 @@ export default function GradeInputPage({
   const [isSyncStudentsOpen, setIsSyncStudentsOpen] = useState(false);
   const [syncInitialFile, setSyncInitialFile] = useState<File | null>(null);
   const [isImportGradesOpen, setIsImportGradesOpen] = useState(false);
+  const [importInitialFile, setImportInitialFile] = useState<File | null>(null);
+  const [isRoundtripModalOpen, setIsRoundtripModalOpen] = useState(false);
+  const [hasCachedCsdlTemplate, setHasCachedCsdlTemplate] = useState(false);
   const [isClasshubModalOpen, setIsClasshubModalOpen] = useState(false);
 
   const tableRef = useRef<HTMLTableElement>(null);
@@ -289,6 +296,22 @@ export default function GradeInputPage({
     fetchData();
   }, [classId, subject, academicYear, router, loadGrades]);
 
+  // Kiểm tra file mẫu CSDL đã nhớ trong trình duyệt (IndexedDB)
+  useEffect(() => {
+    if (!classId || !subject || !academicYear) return;
+    let cancelled = false;
+    getCsdlTemplate(classId, subject, academicYear, semester)
+      .then((rec) => {
+        if (!cancelled) setHasCachedCsdlTemplate(Boolean(rec));
+      })
+      .catch(() => {
+        if (!cancelled) setHasCachedCsdlTemplate(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [classId, subject, academicYear, semester]);
+
   // Warn before leaving if unsaved changes exist
   useEffect(() => {
     const handler = (e: BeforeUnloadEvent) => {
@@ -345,11 +368,10 @@ export default function GradeInputPage({
         gradeMode,
         [field]: value,
       };
-      updated.average = computeSemesterResult(
-        updated,
-        gradeMode,
-        minTxRequired
-      ).value;
+      const semRes = computeSemesterResult(updated, gradeMode, minTxRequired);
+      updated.average = semRes.value;
+      updated.officialAverage = semRes.officialValue;
+      updated.isComplete = semRes.isComplete;
 
       return {
         ...prev,
@@ -600,11 +622,10 @@ export default function GradeInputPage({
           }
         });
 
-        updated.average = computeSemesterResult(
-          updated,
-          gradeMode,
-          minTxRequired
-        ).value;
+        const semRes = computeSemesterResult(updated, gradeMode, minTxRequired);
+        updated.average = semRes.value;
+        updated.officialAverage = semRes.officialValue;
+        updated.isComplete = semRes.isComplete;
         next[std.id] = {
           ...next[std.id],
           [semester]: updated,
@@ -632,6 +653,46 @@ export default function GradeInputPage({
       toast.success(`Đã dán nhanh ${appliedCount} ô từ Excel!`);
     }
   };
+
+  const resolveSemesterDisplay = useCallback(
+    (g: GradeData | undefined) => {
+      if (!g) {
+        return {
+          res: computeSemesterResult({}, gradeMode, minTxRequired),
+          official: null as GradeCellValue,
+          provisional: null as GradeCellValue,
+          isProvisional: false,
+        };
+      }
+      const hasComponents = [
+        g.tx1,
+        g.tx2,
+        g.tx3,
+        g.tx4,
+        g.tx5,
+        g.gk,
+        g.ck,
+      ].some((v) => v != null && String(v) !== "");
+
+      if (!hasComponents && g.average != null) {
+        return {
+          res: computeSemesterResult(g, gradeMode, minTxRequired),
+          official: g.officialAverage ?? g.average,
+          provisional: g.average,
+          isProvisional: false,
+        };
+      }
+
+      const res = computeSemesterResult(g, gradeMode, minTxRequired);
+      return {
+        res,
+        official: res.officialValue,
+        provisional: res.provisionalValue,
+        isProvisional: res.isProvisional,
+      };
+    },
+    [gradeMode, minTxRequired]
+  );
 
   const handleExportCsdl = async (options: {
     isTemplate: boolean;
@@ -662,6 +723,10 @@ export default function GradeInputPage({
             teacherName: profile?.fullName || "",
             academicYear,
             semester,
+            gradeMode,
+            minTxRequired,
+            onlyOfficialAverage: !options.isTemplate,
+            includeFormulas: !options.isTemplate,
             includeCommentCol: options.includeCommentCol,
             hideUnusedTxCols: options.hideUnusedTxCols,
             visibleTxCount,
@@ -670,9 +735,13 @@ export default function GradeInputPage({
               const hk1 = grades[std.id!]?.[1];
               const hk2 = grades[std.id!]?.[2];
               const cur = grades[std.id!]?.[semester];
-              const hk1Val = hk1?.average ?? null;
-              const hk2Val = hk2?.average ?? null;
-              const cnVal = computeYearResult(hk1Val, hk2Val, gradeMode);
+              const hk1Disp = resolveSemesterDisplay(hk1);
+              const hk2Disp = resolveSemesterDisplay(hk2);
+              const cnDetailed = computeYearResultDetailed(
+                hk1Disp.official,
+                hk2Disp.official,
+                gradeMode
+              );
 
               return {
                 studentCode: std.studentCode || "",
@@ -686,9 +755,9 @@ export default function GradeInputPage({
                 tx5: cur?.tx5 ?? null,
                 gk: cur?.gk ?? null,
                 ck: cur?.ck ?? null,
-                hk1Avg: hk1Val,
-                hk2Avg: hk2Val,
-                cnAvg: cnVal,
+                hk1Avg: hk1Disp.official,
+                hk2Avg: hk2Disp.official,
+                cnAvg: cnDetailed.officialValue,
                 comment: cur?.comment || "",
               };
             }),
@@ -764,6 +833,18 @@ export default function GradeInputPage({
     });
     return out;
   }, [students, grades, semester]);
+
+  const pemPreflight = useMemo(
+    () =>
+      validatePemGradebookForCsdl({
+        students,
+        gradesByStudentId: currentSemesterFlatGrades,
+        semester,
+        gradeMode,
+        minTxRequired,
+      }),
+    [students, currentSemesterFlatGrades, semester, gradeMode, minTxRequired]
+  );
 
   if (loading) {
     return (
@@ -850,11 +931,34 @@ export default function GradeInputPage({
               </button>
 
               <button
-                onClick={() => setIsImportGradesOpen(true)}
+                onClick={() => {
+                  setImportInitialFile(null);
+                  setIsImportGradesOpen(true);
+                }}
                 className="flex items-center gap-1.5 bg-emerald-100 text-emerald-800 hover:bg-emerald-200 px-3.5 py-2 rounded-xl text-sm font-bold transition-colors"
               >
                 <Upload size={17} />
                 <span>Nhập Excel (CSDL)</span>
+              </button>
+
+              <button
+                onClick={() => setIsRoundtripModalOpen(true)}
+                className={`relative flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-sm font-bold border transition-colors ${
+                  hasCachedCsdlTemplate
+                    ? "bg-indigo-600 text-white border-indigo-600 hover:bg-indigo-700"
+                    : "bg-indigo-50 text-indigo-800 border-indigo-200 hover:bg-indigo-100"
+                }`}
+                title="Kiểm tra file Excel lớp (xem đọc được dạng nào) và bơm điểm nạp ngược file mẫu CSDL"
+              >
+                <FileCheck2 size={17} />
+                <span>Chuẩn CSDL &amp; Nạp ngược</span>
+                {hasCachedCsdlTemplate ? (
+                  <span className="w-2 h-2 rounded-full bg-emerald-300" title="Đã nhớ file mẫu CSDL" />
+                ) : pemPreflight.stats.validMoetCodes < students.length ? (
+                  <span className="px-1.5 py-0.5 text-[10px] rounded-full bg-amber-200 text-amber-900">
+                    {students.length - pemPreflight.stats.validMoetCodes}
+                  </span>
+                ) : null}
               </button>
 
               <div className="relative" ref={exportMenuRef}>
@@ -872,7 +976,17 @@ export default function GradeInputPage({
                   <ChevronDown size={15} />
                 </button>
                 {showExportMenu && (
-                  <div className="absolute right-0 mt-1.5 w-64 bg-white rounded-xl shadow-xl border border-slate-200 py-1.5 z-40 text-sm">
+                  <div className="absolute right-0 mt-1.5 w-72 bg-white rounded-xl shadow-xl border border-slate-200 py-1.5 z-40 text-sm">
+                    <button
+                      onClick={() => {
+                        setShowExportMenu(false);
+                        setIsRoundtripModalOpen(true);
+                      }}
+                      className="w-full text-left px-4 py-2 hover:bg-indigo-50 font-bold text-indigo-700"
+                    >
+                      Bơm điểm vào file mẫu CSDL gốc (Nạp ngược)
+                    </button>
+                    <div className="my-1 border-t border-slate-100" />
                     <button
                       onClick={() =>
                         handleExportCsdl({
@@ -883,7 +997,7 @@ export default function GradeInputPage({
                       }
                       className="w-full text-left px-4 py-2 hover:bg-slate-50 font-semibold text-slate-800"
                     >
-                      Xuất Bảng điểm chuẩn CSDL (15 cột)
+                      Xuất Bảng điểm chuẩn CSDL (15 cột + công thức)
                     </button>
                     <button
                       onClick={() =>
@@ -1273,9 +1387,22 @@ export default function GradeInputPage({
                         if (!studentGrades) return null;
 
                         const g = studentGrades[semester];
-                        const hk1Avg = studentGrades[1]?.average ?? null;
-                        const hk2Avg = studentGrades[2]?.average ?? null;
-                        const cnAvg = computeYearResult(hk1Avg, hk2Avg, gradeMode);
+                        const hk1Disp = resolveSemesterDisplay(studentGrades[1]);
+                        const hk2Disp = resolveSemesterDisplay(studentGrades[2]);
+                        const cnRes = computeYearResultDetailed(
+                          hk1Disp.official ?? hk1Disp.provisional,
+                          hk2Disp.official ?? hk2Disp.provisional,
+                          gradeMode
+                        );
+                        const hk1Official = hk1Disp.official;
+                        const hk2Official = hk2Disp.official;
+                        const cnOfficial =
+                          hk1Official !== null && hk2Official !== null
+                            ? cnRes.officialValue
+                            : null;
+                        const cnProvisional = cnRes.provisionalValue;
+                        const cnIsProvisional =
+                          cnProvisional !== null && cnOfficial === null;
                         const isDirty = dirtyStudentIds.has(sid);
                         const hasOfficialCode = isOfficialMoetCode(student.studentCode);
                         const normDob = normalizeDobToVi(student.dob) || student.dob || "";
@@ -1523,36 +1650,70 @@ export default function GradeInputPage({
 
                             {/* HK1 */}
                             <td className="p-2.5 text-center border-r border-slate-100">
-                              <span
-                                className={`inline-block font-bold text-sm ${
-                                  hk1Avg == null ? "text-slate-300" : "text-slate-700"
-                                }`}
-                              >
-                                {formatGradeCellDisplay(hk1Avg) || "-"}
-                              </span>
+                              {hk1Disp.official !== null ? (
+                                <span className="inline-block font-bold text-sm text-slate-800">
+                                  {formatGradeCellDisplay(hk1Disp.official)}
+                                </span>
+                              ) : hk1Disp.isProvisional ? (
+                                <span
+                                  className="inline-flex items-center gap-0.5 text-xs font-semibold italic text-amber-700"
+                                  title={`Điểm tạm tính — chưa chốt CSDL vì thiếu: ${hk1Disp.res.missingParts.join(", ")}`}
+                                >
+                                  {formatGradeCellDisplay(hk1Disp.provisional)}
+                                  <sup className="text-[9px] not-italic font-bold">tạm</sup>
+                                </span>
+                              ) : (
+                                <span className="inline-block font-bold text-sm text-slate-300">
+                                  -
+                                </span>
+                              )}
                             </td>
 
                             {/* HK2 */}
                             <td className="p-2.5 text-center border-r border-slate-100">
-                              <span
-                                className={`inline-block font-bold text-sm ${
-                                  hk2Avg == null ? "text-slate-300" : "text-slate-700"
-                                }`}
-                              >
-                                {formatGradeCellDisplay(hk2Avg) || "-"}
-                              </span>
+                              {hk2Disp.official !== null ? (
+                                <span className="inline-block font-bold text-sm text-slate-800">
+                                  {formatGradeCellDisplay(hk2Disp.official)}
+                                </span>
+                              ) : hk2Disp.isProvisional ? (
+                                <span
+                                  className="inline-flex items-center gap-0.5 text-xs font-semibold italic text-amber-700"
+                                  title={`Điểm tạm tính — chưa chốt CSDL vì thiếu: ${hk2Disp.res.missingParts.join(", ")}`}
+                                >
+                                  {formatGradeCellDisplay(hk2Disp.provisional)}
+                                  <sup className="text-[9px] not-italic font-bold">tạm</sup>
+                                </span>
+                              ) : (
+                                <span className="inline-block font-bold text-sm text-slate-300">
+                                  -
+                                </span>
+                              )}
                             </td>
 
                             {/* Cả năm */}
                             <td className="p-2.5 text-center border-r border-slate-100 bg-blue-50/40">
-                              <span
-                                className={`inline-block px-2.5 py-0.5 rounded font-bold text-sm ${getResultBadgeClass(
-                                  cnAvg,
-                                  gradeMode
-                                )}`}
-                              >
-                                {formatGradeCellDisplay(cnAvg) || "-"}
-                              </span>
+                              {cnOfficial !== null ? (
+                                <span
+                                  className={`inline-block px-2.5 py-0.5 rounded font-bold text-sm ${getResultBadgeClass(
+                                    cnOfficial,
+                                    gradeMode
+                                  )}`}
+                                >
+                                  {formatGradeCellDisplay(cnOfficial)}
+                                </span>
+                              ) : cnIsProvisional ? (
+                                <span
+                                  className="inline-flex items-center gap-0.5 text-xs font-semibold italic text-amber-700"
+                                  title="ĐTBmcn tạm tính — chưa đủ điểm chốt HK1 & HK2"
+                                >
+                                  {formatGradeCellDisplay(cnProvisional)}
+                                  <sup className="text-[9px] not-italic font-bold">tạm</sup>
+                                </span>
+                              ) : (
+                                <span className="inline-block font-bold text-sm text-slate-300">
+                                  -
+                                </span>
+                              )}
                             </td>
 
                             {/* Comment */}
@@ -1599,7 +1760,7 @@ export default function GradeInputPage({
                     const studentGrades = grades[sid];
                     if (!studentGrades) return null;
                     const g = studentGrades[semester];
-                    const avgHK = g?.average ?? null;
+                    const curDisp = resolveSemesterDisplay(g);
 
                     return (
                       <div
@@ -1622,9 +1783,17 @@ export default function GradeInputPage({
                             <span className="text-[10px] font-bold text-slate-400 uppercase block">
                               KQ HK{semester}
                             </span>
-                            <span className="font-black text-blue-700 text-base">
-                              {formatGradeCellDisplay(avgHK) || "-"}
-                            </span>
+                            {curDisp.official !== null ? (
+                              <span className="font-black text-blue-700 text-base">
+                                {formatGradeCellDisplay(curDisp.official)}
+                              </span>
+                            ) : curDisp.isProvisional ? (
+                              <span className="font-bold italic text-amber-700 text-sm">
+                                {formatGradeCellDisplay(curDisp.provisional)} (tạm)
+                              </span>
+                            ) : (
+                              <span className="font-bold text-slate-400 text-base">-</span>
+                            )}
                           </div>
                         </div>
 
@@ -1802,7 +1971,10 @@ export default function GradeInputPage({
           <CsdlGradeImportModal
             mode="single"
             isOpen={isImportGradesOpen}
-            onClose={() => setIsImportGradesOpen(false)}
+            onClose={() => {
+              setIsImportGradesOpen(false);
+              setImportInitialFile(null);
+            }}
             classData={classData}
             students={students}
             subject={subject}
@@ -1810,8 +1982,11 @@ export default function GradeInputPage({
             semester={semester}
             gradeMode={gradeMode}
             profile={profile}
+            initialFile={importInitialFile}
+            onTemplateSaved={() => setHasCachedCsdlTemplate(true)}
             onOpenDetailedSync={(file) => {
               setIsImportGradesOpen(false);
+              setImportInitialFile(null);
               setSyncInitialFile(file);
               setIsSyncStudentsOpen(true);
             }}
@@ -1866,11 +2041,14 @@ export default function GradeInputPage({
                   ...patch,
                   gradeMode,
                 };
-                updated.average = computeSemesterResult(
+                const semRes = computeSemesterResult(
                   updated,
                   gradeMode,
                   minTxRequired
-                ).value;
+                );
+                updated.average = semRes.value;
+                updated.officialAverage = semRes.officialValue;
+                updated.isComplete = semRes.isComplete;
                 mergedMap[sid] = {
                   ...mergedMap[sid],
                   [semester]: updated,
@@ -1894,6 +2072,31 @@ export default function GradeInputPage({
                   `Đã nạp điểm cho ${importedIds.size} học sinh! Nhấn "Lưu điểm" để hoàn tất.`
                 );
               }
+            }}
+          />
+
+          <CsdlTemplateRoundtripModal
+            isOpen={isRoundtripModalOpen}
+            onClose={() => setIsRoundtripModalOpen(false)}
+            classData={classData}
+            students={students}
+            gradesBySemester={grades}
+            subject={subject}
+            academicYear={academicYear}
+            semester={semester}
+            gradeMode={gradeMode}
+            minTxRequired={minTxRequired}
+            user={user}
+            onTemplateCacheChange={(hasCached) => setHasCachedCsdlTemplate(hasCached)}
+            onOpenImportWithFile={(file) => {
+              setIsRoundtripModalOpen(false);
+              setImportInitialFile(file);
+              setIsImportGradesOpen(true);
+            }}
+            onOpenSyncWithFile={(file) => {
+              setIsRoundtripModalOpen(false);
+              setSyncInitialFile(file);
+              setIsSyncStudentsOpen(true);
             }}
           />
 

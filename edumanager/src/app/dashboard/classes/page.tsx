@@ -7,9 +7,34 @@ import { ClassData, classService } from "@/lib/services/class.service";
 import { assignmentService } from "@/lib/services/assignment.service";
 import ClassModal from "@/components/classes/ClassModal";
 import SyncScheduleAssignmentModal from "@/components/classes/SyncScheduleAssignmentModal";
+import CsdlSchoolRosterImportModal from "@/components/classes/CsdlSchoolRosterImportModal";
 import { useRouter } from "next/navigation";
 import toast from "react-hot-toast";
-import { Loader2, Plus, Edit3, Trash2, Users, Eye, FileSpreadsheet } from "lucide-react";
+import {
+  Loader2,
+  Plus,
+  Edit3,
+  Trash2,
+  Users,
+  FileSpreadsheet,
+  Building2,
+} from "lucide-react";
+
+async function loadVisibleClassesList(
+  isAdminOrBGH: boolean,
+  teacherId?: string
+): Promise<ClassData[]> {
+  const data = await classService.getAllClasses();
+  if (isAdminOrBGH) {
+    return data;
+  }
+  if (teacherId) {
+    const assignments = await assignmentService.getAssignmentsByTeacherId(teacherId);
+    const assignedClassIds = new Set(assignments.map((a) => a.classId));
+    return data.filter((cls) => cls.id && assignedClassIds.has(cls.id));
+  }
+  return [];
+}
 
 export default function ClassesManagementPage() {
   const { profile } = useAuth();
@@ -21,24 +46,17 @@ export default function ClassesManagementPage() {
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [selectedClass, setSelectedClass] = useState<ClassData | null>(null);
   const [isSyncModalOpen, setIsSyncModalOpen] = useState(false);
+  const [isSchoolRosterModalOpen, setIsSchoolRosterModalOpen] = useState(false);
 
   const isAdminOrBGH = profile?.role === "ADMIN" || profile?.role === "SUPER_ADMIN" || profile?.role === "BGH";
+  const teacherId = profile?.id;
+  const hasProfile = Boolean(profile);
 
   const fetchClasses = async () => {
     try {
       setLoading(true);
-      const data = await classService.getAllClasses();
-      
-      if (isAdminOrBGH) {
-        setClasses(data);
-      } else if (profile?.id) {
-        const assignments = await assignmentService.getAssignmentsByTeacherId(profile.id);
-        const assignedClassIds = new Set(assignments.map(a => a.classId));
-        const filteredClasses = data.filter(cls => cls.id && assignedClassIds.has(cls.id));
-        setClasses(filteredClasses);
-      } else {
-        setClasses([]);
-      }
+      const list = await loadVisibleClassesList(isAdminOrBGH, teacherId);
+      setClasses(list);
     } catch (error) {
       console.error("Error fetching classes:", error);
       toast.error("Lỗi tải danh sách lớp học.");
@@ -48,10 +66,24 @@ export default function ClassesManagementPage() {
   };
 
   useEffect(() => {
-    if (profile) {
-      fetchClasses();
-    }
-  }, [profile]);
+    if (!hasProfile) return;
+    let active = true;
+    loadVisibleClassesList(isAdminOrBGH, teacherId)
+      .then((list) => {
+        if (!active) return;
+        setClasses(list);
+        setLoading(false);
+      })
+      .catch((error) => {
+        if (!active) return;
+        console.error("Error fetching classes:", error);
+        toast.error("Lỗi tải danh sách lớp học.");
+        setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [hasProfile, isAdminOrBGH, teacherId]);
 
   const handleOpenModal = (classItem: ClassData | null = null) => {
     setSelectedClass(classItem);
@@ -88,7 +120,14 @@ export default function ClassesManagementPage() {
           </div>
           
           {isAdminOrBGH && (
-            <div className="flex items-center gap-3">
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                onClick={() => setIsSchoolRosterModalOpen(true)}
+                className="flex items-center gap-2 bg-teal-600 hover:bg-teal-700 text-white px-4 py-2 rounded-lg font-medium transition-colors shadow-sm"
+              >
+                <Building2 size={18} />
+                <span>Nhập HS toàn trường (CSDL)</span>
+              </button>
               <button
                 onClick={() => setIsSyncModalOpen(true)}
                 className="flex items-center gap-2 bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-2 rounded-lg font-medium transition-colors shadow-sm"
@@ -193,6 +232,17 @@ export default function ClassesManagementPage() {
         onClose={() => setIsSyncModalOpen(false)}
         onSuccess={() => {
           setIsSyncModalOpen(false);
+          fetchClasses();
+        }}
+      />
+
+      <CsdlSchoolRosterImportModal
+        isOpen={isSchoolRosterModalOpen}
+        onClose={() => setIsSchoolRosterModalOpen(false)}
+        existingClasses={classes}
+        profile={profile}
+        onSuccess={() => {
+          setIsSchoolRosterModalOpen(false);
           fetchClasses();
         }}
       />
